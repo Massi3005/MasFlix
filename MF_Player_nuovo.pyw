@@ -1,0 +1,3332 @@
+# mf_player.pyw — MasFlix Player (PySide6 + VLC) — versione robusta
+# - Menù pulito (File / Riproduzione / Tracce / Visualizza)
+# - Pulsanti rotondi centrati (PrevEP, -10s, Play/Pause, Stop, +10s, NextEP) + Volume a destra
+# - Autoplay episodio successivo, caricamento SUB esterni automatico o manuale
+# - Anti-crash silenzioso: set path VLC, MessageBox nativo, debug log
+# - Parametro opzionale: --vlc-dir "C:\Program Files\VideoLAN\VLC"
+# Per chatGPT: 1. dammi sempre spiegazioni con precisione chirurgica
+#              2. quando effettuiamo modifiche, prestare attenzione a non perdere la funzione per leggere tracce audio e sottotoli
+
+import sys, os, json, argparse, platform, traceback
+from pathlib import Path
+from datetime import datetime
+
+
+from PySide6.QtCore import Qt, QTimer, QSize, QEvent, QByteArray, QPointF, QPoint, QRect, QUrl, Signal
+
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFileDialog, QMessageBox,
+    QVBoxLayout, QHBoxLayout, QLabel, QSlider, QMenu, QToolButton, QStyle, QSizePolicy,
+    QStyleOptionSlider, QListWidget, QListWidgetItem, QPushButton, QAbstractItemView
+)
+# Base directory for resources/config (works in script and PyInstaller)
+try:
+    APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+  
+except Exception:
+    APP_DIR = Path(__file__).resolve().parent
+    
+LOG_PATH = APP_DIR / "MF_Player.log"
+WATCH_PATH = APP_DIR / "watch_history.json"   # segnalibri “ultimo visto”
+RESUME_PATH = APP_DIR / "resume_history.json"  # ripresa puntuale
+
+
+
+
+
+from PySide6.QtGui import (
+    QIcon, QPainter, QPixmap, QFont, QAction, QActionGroup,
+    QPen, QColor, QPolygonF, QShortcut, QKeySequence, QCursor,
+    QLinearGradient, QPainterPath
+)
+
+
+
+import math
+
+class _TopOverlay(QWidget):
+    def __init__(self, target, on_dbl, on_ctx, on_move, on_wheel, on_click=None):
+        # top-level trasparente, sempre sopra
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAcceptDrops(True)
+
+        self._target = target
+        self._on_dbl = on_dbl
+        self._on_ctx = on_ctx
+        self._on_move = on_move
+        self._on_wheel = on_wheel
+        self._on_click = on_click
+
+        # Timer per distinguere singolo click vs doppio click
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.setInterval(200)  # finestra anti-doppio-click
+        self._click_timer.timeout.connect(lambda: self._on_click() if self._on_click else None)
+
+    def paintEvent(self, e):
+        # Velo quasi invisibile, solo per far “prendere” i click all’overlay
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        p.end()
+
+
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            # Apri il menu nel punto giusto: mappa dall’overlay al video_frame
+            local_in_target = self._target.mapFromGlobal(self.mapToGlobal(e.pos()))
+            self._on_ctx(local_in_target)
+            e.accept()
+            return
+
+        if e.button() == Qt.LeftButton and self._on_click:
+            # Avvia un singolo-click “ritardato”.
+            # Se entro 200 ms arriva un doppio click, lo annulleremo.
+            self._click_timer.start()
+            e.accept()
+            return
+
+        super().mousePressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            # Se stava per scattare il singolo click, annullalo.
+            if self._click_timer.isActive():
+                self._click_timer.stop()
+            self._on_dbl()
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
+
+
+    def mouseMoveEvent(self, e):
+        self._on_move(); e.accept()
+
+    def wheelEvent(self, e):
+        try:
+            dy = e.angleDelta().y()
+            self._on_wheel(+2 if dy > 0 else -2)
+        except Exception:
+            pass
+        e.accept()
+
+    def contextMenuEvent(self, e):
+        # traduci la posizione dall’overlay (globale) alle coord del video_frame
+        local_in_target = self._target.mapFromGlobal(self.mapToGlobal(e.pos()))
+        self._on_ctx(local_in_target)
+        e.accept()
+
+
+
+    def dragEnterEvent(self, e):
+        try:
+            md = e.mimeData()
+            if md and md.hasUrls():
+                for u in md.urls():
+                    if u.isLocalFile():
+                        e.acceptProposedAction()
+                        return
+        except Exception:
+            pass
+        e.ignore()
+
+    def dropEvent(self, e):
+        try:
+            md = e.mimeData()
+            paths = []
+            if md and md.hasUrls():
+                for u in md.urls():
+                    if u.isLocalFile():
+                        paths.append(u.toLocalFile())
+            if paths:
+                # inoltra alla finestra principale
+                try:
+                    win = self._target.window()
+                    handler = getattr(win, "_handle_dropped_files", None)
+                    if callable(handler):
+                        handler(paths)
+                except Exception:
+                    pass
+                e.acceptProposedAction()
+                return
+        except Exception:
+            pass
+        e.ignore()
+        
+class _VolHud(QWidget):
+    """HUD volume stile VLC (percentuale + barra triangolare a gradiente)."""
+    def __init__(self, parent=None, maxval=125):
+        super().__init__(parent, Qt.FramelessWindowHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._value = 0
+        self._max = maxval
+        self._w, self._h = 150, 44
+        self.resize(self._w, self._h)
+
+    def setRangeMax(self, m: int):
+        self._max = max(1, int(m)); self.update()
+
+    def setValue(self, v: int):
+        self._value = max(0, min(int(v), self._max)); self.update()
+
+    def sizeHint(self):  # opzionale
+        return QSize(self._w, self._h)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing, True)
+
+        # Fondo arrotondato semi-trasparente
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 170))
+        p.drawRoundedRect(self.rect(), 8, 8)
+
+        # Testo percentuale (sopra la barra)
+        p.setPen(QColor(235, 235, 235))
+        f = QFont(self.font()); f.setBold(True)
+        p.setFont(f)
+        p.drawText(0, 2, self.width(), 18, Qt.AlignHCenter | Qt.AlignVCenter, f"{self._value}%")
+
+        # Icona altoparlante a sinistra
+        spix = self.style().standardIcon(QStyle.SP_MediaVolume).pixmap(18, 18)
+        p.drawPixmap(8, 22, spix)
+
+        # Geometria barra triangolare
+        bar_x = 32
+        bar_y = 22
+        bar_w = self.width() - bar_x - 10
+        bar_h = 16
+
+        # Poligono tipo "wedge" (alto inclinato verso la punta destra)
+        top_slope = 0.25  # 0=rettangolare, 0.25=leggero triangolo
+        path = QPainterPath()
+        path.moveTo(bar_x, bar_y + bar_h)
+        path.lineTo(bar_x, bar_y)
+        path.lineTo(bar_x + bar_w, bar_y + bar_h * (1.0 - top_slope))
+        path.lineTo(bar_x + bar_w, bar_y + bar_h)
+        path.closeSubpath()
+
+        # Riempimento proporzionale
+        ratio = 0 if self._max <= 0 else (self._value / self._max)
+        fill_w = int(bar_w * ratio)
+        grad = QLinearGradient(bar_x, 0, bar_x + bar_w, 0)
+        grad.setColorAt(0.0, QColor(30, 200, 30))    # verde
+        grad.setColorAt(0.65, QColor(235, 200, 40))  # giallo
+        grad.setColorAt(1.0, QColor(235, 80, 30))    # arancio/rosso
+
+        p.save()
+        p.setClipPath(path)
+        p.fillRect(bar_x, bar_y, fill_w, bar_h, grad)
+        p.restore()
+
+        # Contorno leggero
+        p.setPen(QPen(QColor(255, 255, 255, 90), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+
+
+def log(msg: str):
+    try:
+        LOG_PATH.write_text(LOG_PATH.read_text(encoding="utf-8") + msg + "\n", encoding="utf-8")
+    except FileNotFoundError:
+        LOG_PATH.write_text(msg + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+def fatal(msg: str):
+    # MessageBox nativo anche senza QApplication
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, msg, "MasFlix Player - Errore", 0x10)
+    except Exception:
+        pass
+    log("[FATAL] " + msg)
+    sys.exit(1)
+
+log("=== Avvio MasFlix Player ===")
+log(f"Python: {platform.python_version()} arch={platform.architecture()[0]} exe={sys.executable}")
+log(f"argv: {sys.argv}")
+
+# ---------------- VLC path prepare ----------------
+def prepare_vlc_path(vlc_dir: str | None = None) -> bool:
+    if platform.system() != "Windows":
+        return True
+    candidates = []
+    if vlc_dir:
+        candidates.append(vlc_dir)
+    candidates += [
+        r"C:\Program Files\VideoLAN\VLC",
+        r"C:\Program Files (x86)\VideoLAN\VLC",
+    ]
+    for base in candidates:
+        base_p = Path(base)
+        if (base_p / "libvlc.dll").exists():
+            try:
+                os.add_dll_directory(str(base_p))
+                os.environ.setdefault("VLC_PLUGIN_PATH", str(base_p / "plugins"))
+                log(f"VLC dir set: {base_p}")
+                return True
+            except Exception as e:
+                log(f"[WARN] os.add_dll_directory failed: {e}")
+    log("[WARN] libvlc.dll non trovato nelle posizioni note.")
+    return False
+
+# ---------------- Utils JSON / Playlist ----------------
+def _get_episode_file_path(ep: dict) -> str:
+    for key in ("file", "percorso", "percorso_file", "percorso file", "path"):
+        if key in ep and ep[key]:
+            return ep[key]
+    return ""
+
+def _normalize_title(s: str) -> str:
+    return (s or "").strip().casefold()
+
+# --- Folder helpers (per tie-break cartella) ---
+def _dominant_parent_dirname_of_series(series_obj: dict) -> str:
+    """
+    Calcola il basename di cartella più frequente tra i file episodio
+    della serie (es. 'One Piece', 'Bleach', 'Serie TV', 'Anime', ecc.).
+    Ritorna stringa normalizzata (casefold) o '' se non determinabile.
+    """
+    from collections import Counter
+    dirs = []
+    for st in (series_obj.get("stagioni") or series_obj.get("seasons") or []):
+        for ep in (st.get("episodi") or st.get("episodes") or []):
+            fpath = _get_episode_file_path(ep)
+            if not fpath:
+                continue
+            try:
+                parent = Path(fpath).resolve().parent.name
+                if parent:
+                    dirs.append(parent.strip().casefold())
+            except Exception:
+                pass
+    if not dirs:
+        return ""
+    # Più frequente
+    return Counter(dirs).most_common(1)[0][0]
+
+    
+def _merge_catalog_lists(data):
+    """
+    Accetta:
+      - lista di serie (già OK)
+      - oppure dict con chiavi 'serie' e/o 'anime'
+    Ritorna SEMPRE una lista unificata di serie.
+    """
+    if isinstance(data, (list, tuple)):
+        return list(data)
+    out = []
+    if isinstance(data, dict):
+        for key in ("serie", "series", "anime"):
+            val = data.get(key)
+            if isinstance(val, list):
+                out.extend(val)
+    return out
+
+def _build_playlist_from_series_obj(series_obj: dict):
+    """Costruisce una playlist completa a partire dall'oggetto 'serie' già selezionato."""
+    plist = []
+    stagioni = series_obj.get("stagioni") or series_obj.get("seasons") or []
+    try:
+        stagioni = sorted(stagioni, key=lambda x: int(x.get("numero") or x.get("number") or 0))
+    except Exception:
+        pass
+
+    for st in stagioni:
+        snum = st.get("numero") or st.get("number") or None
+        episodi = st.get("episodi") or st.get("episodes") or []
+        try:
+            episodi = sorted(episodi, key=lambda e: int(e.get("numero") or e.get("number") or 0))
+        except Exception:
+            pass
+        for ep in episodi:
+            enum = ep.get("numero") or ep.get("number") or None
+            etit = ep.get("titolo") or ep.get("title") or (f"Episodio {enum}" if enum else "Episodio")
+            fpath = _get_episode_file_path(ep)
+            if not fpath:
+                continue
+            plist.append({
+                "series": series_obj.get("titolo") or series_obj.get("title") or series_obj.get("name") or "",
+                "season": int(snum) if snum else None,
+                "episode": int(enum) if enum else None,
+                "title": etit,
+                "path": fpath
+            })
+
+    return plist
+
+
+def load_series_playlist(catalog_path: str, series_name: str,
+                         start_season: int | None = None,
+                         start_episode: int | None = None,
+                         prefer_dirname: str | None = None,
+                         series_id: str | None = None):
+
+    p = Path(catalog_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Catalogo non trovato: {catalog_path}")
+
+    data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+    data = _merge_catalog_lists(data)
+    if not data:
+        raise ValueError("Catalogo vuoto o struttura JSON inattesa.")
+
+    goal = _normalize_title(series_name)
+
+    # --- helper: titolo normalizzato serie ---
+    def _norm_title(sobj: dict) -> str:
+        return _normalize_title(sobj.get("titolo") or sobj.get("title") or sobj.get("name") or "")
+
+    # --- helper: raccogli ID serie dalle varie chiavi possibili ---
+    def _series_ids(sobj: dict):
+        for k in ("id", "tmdb_id", "tmdbId", "tmdb", "series_id"):
+            v = sobj.get(k)
+            if v is not None:
+                yield str(v).strip()
+
+    # --- filtro ID se passato ---
+    if series_id:
+        sid = str(series_id).strip()
+        filtered = [s for s in data if sid in set(_series_ids(s))]
+        if filtered:
+            data = filtered  # restringi il campo ai match per ID
+
+    # --- helper: contiene davvero S/E? ---
+    def _has_se(seasons: list, s: int, e: int) -> bool:
+        try:
+            for st in (seasons or []):
+                snum = int(st.get("numero") or st.get("number") or -1)
+                if snum != int(s):
+                    continue
+                for ep in (st.get("episodi") or st.get("episodes") or []):
+                    if int(ep.get("numero") or ep.get("number") or -1) == int(e):
+                        fpath = _get_episode_file_path(ep)
+                        if fpath:
+                            return True
+            return False
+        except Exception:
+            return False
+
+    def _episode_count(seasons: list) -> int:
+        c = 0
+        for st in (seasons or []):
+            c += len(st.get("episodi") or st.get("episodes") or [])
+        return c
+
+    # quanto i path “odorano” del nome richiesto
+    def _folder_score(series_obj: dict, goal_norm: str) -> int:
+        def norm_name(s: str) -> str:
+            import re
+            s = (s or "").casefold().strip()
+            s = re.sub(r"[\s._-]+", " ", s)
+            return s
+        goal_n = norm_name(goal_norm)
+        best = 0
+        seasons = series_obj.get("stagioni") or series_obj.get("seasons") or []
+        for st in seasons:
+            for ep in (st.get("episodi") or st.get("episodes") or []):
+                fpath = _get_episode_file_path(ep)
+                if not fpath:
+                    continue
+                try:
+                    pth = Path(fpath).resolve()
+                    for cand in (pth.parent.name, pth.parent.parent.name if pth.parent and pth.parent.parent else ""):
+                        cn = norm_name(cand)
+                        if not cn:
+                            continue
+                        if cn == goal_n:
+                            best = max(best, 3)
+                        elif cn.startswith(goal_n) or cn.endswith(goal_n) or (goal_n in cn):
+                            best = max(best, 2)
+                        else:
+                            import re
+                            soft_cn   = re.sub(r"[\W_]+", "", cn)
+                            soft_goal = re.sub(r"[\W_]+", "", goal_n)
+                            if soft_cn == soft_goal:
+                                best = max(best, 1)
+                except Exception:
+                    pass
+                if best == 3:
+                    return best
+        return best
+
+    # preferisci serie con la stessa “cartella dominante”
+    def _prefer_dir_score(sobj: dict) -> int:
+        if not prefer_dirname:
+            return 0
+        try:
+            dom = _dominant_parent_dirname_of_series(sobj)
+            pref = prefer_dirname.strip().casefold()
+            if dom and dom == pref:
+                return 2
+            return 1 if (dom and (pref in dom)) else 0
+        except Exception:
+            return 0
+
+    # --- candidati: exact poi fuzzy (bugfix: evita l'nt == goal duplicato) ---
+    exact, fuzzy = [], []
+    for s in data:
+        nt = _norm_title(s)
+        if nt == goal:
+            exact.append(s)
+        elif nt and goal and (nt.startswith(goal) or nt.replace(" ita", "") == goal):
+            fuzzy.append(s)
+
+    candidates = exact or fuzzy or []
+    if candidates:
+        candidates.sort(
+            key=lambda s: (
+                _prefer_dir_score(s),
+                _folder_score(s, goal),
+                _episode_count(s.get("stagioni") or s.get("seasons") or [])
+            ),
+            reverse=True
+        )
+
+    # se ho S/E puntuale, tra i candidati preferisci chi lo contiene davvero
+    target = None
+    if candidates and (start_season is not None and start_episode is not None):
+        with_se = [s for s in candidates if _has_se(s.get("stagioni") or s.get("seasons") or [], start_season, start_episode)]
+        if with_se:
+            with_se.sort(
+                key=lambda s: (
+                    _prefer_dir_score(s),
+                    _folder_score(s, goal),
+                    _episode_count(s.get("stagioni") or s.get("seasons") or [])
+                ),
+                reverse=True
+            )
+            target = with_se[0]
+
+    if target is None and candidates:
+        target = candidates[0]
+
+    if not target:
+        # piano B: scansiona tutto il catalogo per S/E
+        if start_season is not None and start_episode is not None:
+            with_se = [s for s in data if _has_se(s.get("stagioni") or s.get("seasons") or [], start_season, start_episode)]
+            if with_se:
+                with_se.sort(
+                    key=lambda s: (
+                        _prefer_dir_score(s),
+                        _folder_score(s, goal),
+                        _episode_count(s.get("stagioni") or s.get("seasons") or [])
+                    ),
+                    reverse=True
+                )
+                target = with_se[0]
+
+    if not target:
+        raise ValueError(f"Serie '{series_name}' non trovata.")
+
+    # --- costruisci playlist (invariato) ---
+    plist = []
+    stagioni = target.get("stagioni") or target.get("seasons") or []
+    try:
+        stagioni = sorted(stagioni, key=lambda x: int(x.get("numero") or x.get("number") or 0))
+    except Exception:
+        pass
+
+    for st in stagioni:
+        snum = st.get("numero") or st.get("number") or None
+        episodi = st.get("episodi") or st.get("episodes") or []
+        try:
+            episodi = sorted(episodi, key=lambda e: int(e.get("numero") or e.get("number") or 0))
+        except Exception:
+            pass
+        for ep in episodi:
+            enum = ep.get("numero") or ep.get("number") or None
+            etit = ep.get("titolo") or ep.get("title") or f"Episodio {enum if enum else ''}".strip()
+            fpath = _get_episode_file_path(ep)
+            if not fpath:
+                continue
+            plist.append({
+                "series": target.get("titolo") or target.get("title") or "",
+                "season": int(snum) if snum else None,
+                "episode": int(enum) if enum else None,
+                "title": etit,
+                "path": fpath
+            })
+
+    if not plist:
+        raise ValueError(f"Nessun episodio valido per '{series_name}'.")
+
+    # start index se S/E puntuale
+    start_index = 0
+    if start_season is not None and start_episode is not None:
+        for i, it in enumerate(plist):
+            if it["season"] == int(start_season) and it["episode"] == int(start_episode):
+                start_index = i
+                break
+
+    try:
+        log(f"[chooser] richiesta='{series_name}' S{start_season}E{start_episode} id={series_id or '-'} → "
+            f"scelto: {plist[0]['series']} (episodi={len(plist)})")
+    except Exception:
+        pass
+    return plist, start_index
+
+        
+    
+    
+        # Punteggio extra se il nome cartella “preferito” (cartella di origine del file aperto)
+    # coincide con la cartella dominante della serie candidata.
+    def _prefer_dir_score(sobj: dict) -> int:
+        if not prefer_dirname:
+            return 0
+        try:
+            dom = _dominant_parent_dirname_of_series(sobj)
+            pref = prefer_dirname.strip().casefold()
+            if dom and dom == pref:
+                return 2
+            return 1 if (dom and pref in dom) else 0
+        except Exception:
+            return 0
+
+
+    # 1) Candidati per titolo: exact, poi “quasi”
+    exact = []
+    fuzzy = []
+    for s in data:
+        nt = _norm_title(s)
+        if nt == goal:
+            exact.append(s)
+        elif nt and goal and (nt == goal or nt.startswith(goal) or nt.replace(" ita","") == goal):
+            fuzzy.append(s)
+
+
+    candidates = exact or fuzzy or []
+    if candidates:
+        candidates.sort(
+            key=lambda s: (
+                _prefer_dir_score(s),                    # <<< usa la cartella “preferita”
+                _folder_score(s, goal),
+                _episode_count(s.get("stagioni") or s.get("seasons") or [])
+            ),
+            reverse=True
+)
+
+
+    # 2) Se abbiamo S/E richiesto, preferisci la serie che contiene davvero S/E
+    target = None
+    if candidates and (start_season is not None and start_episode is not None):
+        with_se = [s for s in candidates if _has_se(s.get("stagioni") or s.get("seasons") or [], start_season, start_episode)]
+        if with_se:
+            with_se.sort(
+                key=lambda s: (
+                    _prefer_dir_score(s),
+                    _folder_score(s, goal),
+                    _episode_count(s.get("stagioni") or s.get("seasons") or [])
+                ),
+                reverse=True
+            )
+
+            target = with_se[0]
+
+
+
+    # 3) Altrimenti tieni exact → se multipli, prendi quello con più episodi
+    if target is None and candidates:
+        target = candidates[0]
+
+
+
+    if not target:
+        if start_season is not None and start_episode is not None:
+            with_se = [s for s in data if _has_se(s.get("stagioni") or s.get("seasons") or [], start_season, start_episode)]
+            if with_se:
+                with_se.sort(
+                    key=lambda s: (
+                        _prefer_dir_score(s),
+                        _folder_score(s, goal),
+                        _episode_count(s.get("stagioni") or s.get("seasons") or [])
+                    ),
+                    reverse=True
+                )
+
+                target = with_se[0]
+
+
+
+    if not target:
+        raise ValueError(f"Serie '{series_name}' non trovata.")
+
+    # ---- Costruzione playlist identica all’originale ----
+    plist = []
+    stagioni = target.get("stagioni") or target.get("seasons") or []
+    try:
+        stagioni = sorted(stagioni, key=lambda x: int(x.get("numero") or x.get("number") or 0))
+    except Exception:
+        pass
+
+    for st in stagioni:
+        snum = st.get("numero") or st.get("number") or None
+        episodi = st.get("episodi") or st.get("episodes") or []
+        try:
+            episodi = sorted(episodi, key=lambda e: int(e.get("numero") or e.get("number") or 0))
+        except Exception:
+            pass
+        for ep in episodi:
+            enum = ep.get("numero") or ep.get("number") or None
+            etit = ep.get("titolo") or ep.get("title") or f"Episodio {enum if enum else ''}".strip()
+            fpath = _get_episode_file_path(ep)
+            if not fpath:
+                continue
+            plist.append({
+                "series": target.get("titolo") or target.get("title") or "",
+                "season": int(snum) if snum else None,
+                "episode": int(enum) if enum else None,
+                "title": etit,
+                "path": fpath
+            })
+
+    if not plist:
+        raise ValueError(f"Nessun episodio valido per '{series_name}'.")
+
+    # Start index
+    start_index = 0
+    if start_season is not None and start_episode is not None:
+        for i, it in enumerate(plist):
+            if it["season"] == int(start_season) and it["episode"] == int(start_episode):
+                start_index = i
+                break
+
+    # Log utile per capire quale serie è stata scelta
+    try:
+        log(f"[chooser] richiesta='{series_name}' S{start_season}E{start_episode} → scelto: "
+            f"{target.get('titolo') or target.get('title') or ''} "
+            f"(episodi={len(plist)})")
+    except Exception:
+        pass
+
+    return plist, start_index
+    
+    
+def build_playlist_from_file_in_catalog(catalog_path: str, by_file: str):
+    norm_by_file = Path(by_file).resolve().as_posix()
+    p = Path(catalog_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Catalogo non trovato: {catalog_path}")
+
+    data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+    data = _merge_catalog_lists(data)
+    if not data:
+        return ([{"title": Path(by_file).name, "series": "", "season": None, "episode": None, "path": by_file}], 0)
+
+    found = False
+    series_name = None
+    series_obj = None
+
+    for s in data:
+        titolo = s.get("titolo") or s.get("title") or s.get("name") or ""
+        for st in (s.get("stagioni") or s.get("seasons") or []):
+            for ep in (st.get("episodi") or st.get("episodes") or []):
+                fpath = _get_episode_file_path(ep)
+                if not fpath:
+                    continue
+                if Path(fpath).resolve().as_posix().casefold() == norm_by_file.casefold():
+                    found = True
+                    series_name = titolo
+                    series_obj = s
+                    break
+            if found:
+                break
+        if found:
+            break
+
+    if not found or not series_name:
+        return ([{"title": Path(by_file).name, "series": "", "season": None, "episode": None, "path": by_file}], 0)
+
+    # Cartella "preferita" per tie-break residuale
+        # Usa la cartella della serie (due livelli sopra il file) solo per logging/tie-break residuale
+    try:
+        prefer_dirname = Path(by_file).resolve().parent.parent.name.strip().casefold()
+    except Exception:
+        prefer_dirname = None
+
+    # ✅ NUOVO: costruisci la playlist direttamente dall'oggetto serie trovato
+    plist = _build_playlist_from_series_obj(series_obj)
+
+    if not plist:
+        # Fallback estremo: se per qualche motivo la serie non ha episodi validi,
+        # torna al vecchio comportamento e prova per nome (con tie-break).
+        # Nota: qui puoi anche passare un eventuale series_id se vuoi.
+        plist, _ = load_series_playlist(
+            catalog_path,
+            series_name,
+            prefer_dirname=prefer_dirname
+        )
+
+    # Punta all'episodio esatto di ingresso
+    norm_by_file_cf = Path(by_file).resolve().as_posix().casefold()
+    start_index = 0
+    for i, it in enumerate(plist):
+        try:
+            if Path(it["path"]).resolve().as_posix().casefold() == norm_by_file_cf:
+                start_index = i
+                break
+        except Exception:
+            pass
+
+    return plist, start_index
+
+
+
+# ---------------- VLC import (dopo prepare) ----------------
+def import_vlc_or_die():
+    global vlc
+    try:
+        import vlc  # noqa: F401
+    except Exception as e:
+        fatal("python-vlc non importabile.\nEsegui: pip install python-vlc\n\nDettagli:\n" + str(e))
+    # rileggi il modulo
+    import importlib
+    vlc = importlib.import_module("vlc")
+    try:
+        ver = vlc.libvlc_get_version()
+        log(f"libVLC version: {ver}")
+    except Exception as e:
+        log(f"[WARN] libvlc_get_version fallita: {e}")
+    return vlc
+
+# ---------------- UI helpers ----------------
+from PySide6.QtGui import QPalette  # per coerenza, import qui
+
+def style_round_button(btn: QToolButton, size=40):
+    btn.setFixedSize(size, size)
+    btn.setIconSize(QSize(size-16, size-16))
+    btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
+    btn.setFocusPolicy(Qt.NoFocus)
+    btn.setStyleSheet(f"""
+        QToolButton {{
+            border: 1px solid rgba(255,255,255,110);
+            border-radius: {size//2}px;
+            background: rgba(255,255,255,25);
+        }}
+        QToolButton:hover  {{ background: rgba(255,255,255,45); }}
+        QToolButton:pressed{{ background: rgba(255,255,255,70); }}
+    """)
+    
+
+def circular_seek_icon(direction: str = "fwd", size: int = 64, number_text: str = "10", color: QColor | None = None) -> QIcon:
+    """Freccia circolare con numero al centro. direction: 'fwd' | 'back'."""
+    if color is None:
+        color = QColor(0, 0, 0)
+
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    cx, cy = size / 2.0, size / 2.0
+    margin = max(3, size * 0.12)
+    r = (size / 2.0) - margin
+
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+
+    pen = QPen(color); pen.setWidth(max(2, int(size * 0.06)))
+    painter.setPen(pen); painter.setBrush(Qt.NoBrush)
+
+    if direction == "fwd":
+        start_deg, span_deg, tangent_sign = 45, -270, -1  # clockwise
+    else:
+        start_deg, span_deg, tangent_sign = 315, 270, +1  # counterclockwise
+
+    rect = pm.rect().adjusted(int(cx - r), int(cy - r), -int(cx - r), -int(cy - r))
+    painter.drawArc(rect, int(start_deg * 16), int(span_deg * 16))
+
+    end_deg = start_deg + span_deg
+    theta = math.radians(end_deg)
+    ex = cx + r * math.cos(theta)
+    ey = cy - r * math.sin(theta)
+
+    tx = tangent_sign * (-math.sin(theta))
+    ty = tangent_sign * ( math.cos(theta))
+    tlen = max(1e-6, math.hypot(tx, ty)); tx /= tlen; ty /= tlen
+
+    head_len = r * 0.35
+    angle = math.radians(25)
+    def rot(vx, vy, ang): return vx*math.cos(ang) - vy*math.sin(ang), vx*math.sin(ang) + vy*math.cos(ang)
+    rx1, ry1 = rot(tx, ty, +angle)
+    rx2, ry2 = rot(tx, ty, -angle)
+
+    p0 = (ex, ey)
+    p1 = (ex - rx1 * head_len, ey - ry1 * head_len)
+    p2 = (ex - rx2 * head_len, ey - ry2 * head_len)
+
+    painter.setBrush(color)
+    poly = QPolygonF([QPointF(p0[0], p0[1]), QPointF(p1[0], p1[1]), QPointF(p2[0], p2[1])])
+    painter.drawPolygon(poly)
+
+    font = QFont(); font.setBold(True); font.setPointSize(max(8, int(size * 0.34)))
+    painter.setFont(font); painter.setPen(color)
+    painter.drawText(pm.rect(), Qt.AlignCenter, number_text)
+
+    painter.end()
+    return QIcon(pm)
+    
+class _VolInline(QWidget):
+    """Indicatore volume triangolare stile VLC (inline).
+       - Percentuale sopra la rampa
+       - Rampa “wedge” con solo base + diagonale (niente bordo destro)
+       - Click/drag/wheel per cambiare volume
+    """
+    valueChanged = Signal(int)
+
+    def __init__(self, maxval=125, parent=None):
+        super().__init__(parent)
+        self._max = max(1, int(maxval))
+        self._val = 0
+        self._dragging = False
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setFixedHeight(40)          # spazio sufficiente per % sopra + rampa sotto
+        self.setMouseTracking(True)
+
+    # --- API ---
+    def set_max(self, m: int):
+        self._max = max(1, int(m))
+        if self._val > self._max:
+            self._val = self._max
+        self.update()
+
+    def set_value(self, v: int):
+        v = max(0, min(int(v), self._max))
+        if v != self._val:
+            self._val = v
+            self.update()
+
+    def sizeHint(self):
+        return QSize(80, 40)
+
+    # --- input ---
+    def _pos_to_value(self, x: float) -> int:
+        x0 = 1
+        bw = max(1, self.width() - 2)
+        ratio = (float(x) - x0) / bw
+        ratio = 0.0 if ratio < 0 else (1.0 if ratio > 1 else ratio)
+        return int(round(ratio * self._max))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._dragging = True
+            val = self._pos_to_value(e.position().x())
+            self.set_value(val); self.valueChanged.emit(self._val)
+            e.accept(); return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._dragging:
+            val = self._pos_to_value(e.position().x())
+            self.set_value(val); self.valueChanged.emit(self._val)
+            e.accept(); return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._dragging:
+            self._dragging = False
+            e.accept(); return
+        super().mouseReleaseEvent(e)
+
+    def wheelEvent(self, e):
+        dy = e.angleDelta().y()
+        step = +2 if dy > 0 else -2
+        self.set_value(self._val + step); self.valueChanged.emit(self._val)
+        e.accept()
+
+    # --- rendering ---
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing, True)
+
+        w, h = self.width(), self.height()
+        x0 = 1
+        bw = max(1, w - 1)
+
+        # Misure testo
+        fm = p.fontMetrics()
+        text_h = fm.height()
+
+        # --- Rampa centrata otticamente nel widget ---
+        # Triangolo alto ~40-45% del widget (40px -> ~17px), con limiti min/max
+        tri_h = min(18, max(12, int(h * 0.44)))
+        tri_center = h // 2                  # centro del widget = centro dell'icona
+        tri_top = tri_center - tri_h // 2    # posiziona la rampa intorno al centro
+        tri_btm = tri_top + tri_h
+
+        # Margine di sicurezza in basso
+        if tri_btm > h - 2:
+            diff = tri_btm - (h - 2)
+            tri_btm -= diff; tri_top -= diff
+
+        # Testo subito sopra la rampa (senza spostare la rampa)
+        text_y = max(0, tri_top - text_h - 1)
+        text_rect = QRect(x0, text_y, bw, text_h)
+        p.setPen(QColor(34, 34, 34))
+        p.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, f"{self._val}%")
+
+        # Geometria rampa “wedge”
+        tri = [QPointF(x0, tri_btm), QPointF(x0 + bw, tri_top), QPointF(x0 + bw, tri_btm)]
+        path = QPainterPath(tri[0]); path.lineTo(tri[1]); path.lineTo(tri[2]); path.closeSubpath()
+
+        ratio = 0.0 if self._max <= 0 else float(self._val) / float(self._max)
+        fill_w = int(bw * max(0.0, min(1.0, ratio)))
+
+        # Gradiente sx→dx
+        grad = QLinearGradient(x0, 0, x0 + bw, 0)
+        grad.setColorAt(0.00, QColor(30, 200, 30))
+        grad.setColorAt(0.80, QColor(235, 200, 40))
+        grad.setColorAt(1.00, QColor(235, 80, 30))
+
+        p.save()
+        p.setClipPath(path)
+        p.fillRect(x0, tri_top, fill_w, tri_h, grad)
+        p.restore()
+
+        # Contorno “alla VLC”: base + diagonale
+        p.setPen(QPen(QColor(110, 110, 110), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawLine(QPointF(x0, tri_btm), QPointF(x0 + bw, tri_btm))   # base
+        p.drawLine(QPointF(x0, tri_btm), QPointF(x0 + bw, tri_top))   # diagonale
+        p.end()
+
+
+
+
+def numbered_icon(base_icon: QIcon, number_text="10", app: QApplication | None = None) -> QIcon:
+    if app is None: app = QApplication.instance()
+    pm = base_icon.pixmap(64, 64)
+    painter = QPainter(pm)
+    font = QFont(app.font()); font.setPointSize(10); font.setBold(True)
+    painter.setFont(font); painter.setPen(Qt.white)
+    painter.drawText(pm.rect().adjusted(20, 28, -2, -2), Qt.AlignRight | Qt.AlignBottom, number_text)
+    painter.end()
+    return QIcon(pm)
+
+# ---------------- Main Window ----------------
+class MasFlixPlayer(QMainWindow):
+    
+    def __init__(self, playlist=None, start_index=0, title="MasFlix Player"):
+        super().__init__()
+        self.setWindowTitle(title)
+        self.setMinimumSize(640, 360)
+        self.playlist = playlist or []
+        self.index = max(0, min(start_index, len(self.playlist)-1))
+        self._is_dragging_slider = False
+        self._drag_preview_ms = None  # tempo “in anteprima” mentre trascino
+        self._autonext = True
+        self._auto_extsubs = True
+        self._cfg = self._load_cfg()
+        self._watch_history = self._load_watch_history()
+        self._resume_db = self._load_resume_db()
+        self._last_resume_save_ms = -1     # ultima posizione salvata
+        self._resume_offer_ms = None       # ms proposti dal banner "Continua"
+        self._cur_path = None              # path assoluto del file in riproduzione
+
+        self._ending = False  # guard contro doppi eventi/rientri a fine episodio
+        self._ended_fired = False  # evita doppi trigger a fine episodio
+        self._manual_stop = False
+        
+        self._passed_85 = False           # diventa True quando superiamo l'85%
+        self._lastwatch_committed = False # impedisce doppi salvataggi per lo stesso episodio
+
+        self._awake = False  # true quando stiamo inibendo lo spegnimento schermo
+
+        # --- Riproduzione: velocità (+/-) ---
+        self._rates = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
+        self._rate_idx = self._rates.index(1.0)
+        self._pending_rate = 1.0
+                # --- Aspect Ratio ---
+        self._aspect = "auto"  # 'auto' = rapporto della sorgente
+        self._aspect_labels = {
+            "auto": "Automatico (sorgente)",
+            "16:9": "16:9",
+            "4:3": "4:3",
+            "21:9": "21:9",
+            "16:10": "16:10",
+            "1:1": "1:1",
+        }
+
+
+        # Estensioni video per drag&drop
+        self._ext_video = {'.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.m4v'}
+
+        # Scorciatoie tastiera per velocità
+        self._shortcut_minus = QShortcut(QKeySequence(Qt.Key_Minus), self)
+        self._shortcut_minus.setContext(Qt.ApplicationShortcut)
+        self._shortcut_minus.activated.connect(self.rate_down)
+
+        self._shortcut_plus = QShortcut(QKeySequence(Qt.Key_Plus), self)
+        self._shortcut_plus.setContext(Qt.ApplicationShortcut)
+        self._shortcut_plus.activated.connect(self.rate_up)
+       
+                # --- Scrubbing live stile VLC ---
+        self._scrub_live = True                 # Abilita lo scrubbing live
+        self._pending_seek_ms = None            # Ultimo tempo richiesto durante il drag
+        self._scrub_timer = QTimer(self)        # Throttling delle set_time()
+        self._scrub_timer.setSingleShot(True)
+        self._scrub_timer.setInterval(60)       # 60 ms = ~16 fps di aggiornamento; prova 40–80 se vuoi
+        self._scrub_timer.timeout.connect(self._do_live_seek)
+
+        # Nudge per aggiornare il frame quando il video è in pausa
+        self._pause_nudge_timer = QTimer(self)
+        self._pause_nudge_timer.setSingleShot(True)
+        self._pause_nudge_timer.setInterval(40)  # micro-play 40 ms per forzare repaint da pausa
+
+        # VLC init (con messaggi chiari)
+        from PySide6.QtWidgets import QApplication as _QApp  # evita shadowing
+        try:
+            self._ensure_vlc_instance()
+            # UI
+            self._build_menu()
+            self._build_ui()
+            self._restore_cfg()
+
+            # Nascondi cursore in finestra (idle su area video)
+            self._idle_hide_timer = QTimer(self)
+            self._idle_hide_timer.setSingleShot(True)
+            self._idle_hide_timer.setInterval(1800)
+            self._idle_hide_timer.timeout.connect(self._wnd_hide_cursor_if_idle)
+
+            # Timer UI
+            self.timer = QTimer(self)
+            self.timer.setInterval(500)
+            self.timer.timeout.connect(self.update_ui)
+
+            # Drag/vol + dblclick
+            self.setAcceptDrops(True)
+            self.video_frame.installEventFilter(self)
+            self.installEventFilter(self)
+            if self.centralWidget():
+                self.centralWidget().installEventFilter(self)
+
+            # Spazio = Play/Pausa ovunque
+            self._shortcut_space = QShortcut(QKeySequence(Qt.Key_Space), self)
+            self._shortcut_space.setContext(Qt.ApplicationShortcut)
+            self._shortcut_space.activated.connect(self.toggle_play)
+            
+            # Paracadute: Ctrl+Shift+M → esci da FS e ricrea overlay mouse
+            self._shortcut_panic = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
+            self._shortcut_panic.setContext(Qt.ApplicationShortcut)
+            def _panic():
+                try:
+                    if getattr(self, "_fs", False):
+                        self._exit_fullscreen()
+                except Exception:
+                    pass
+                self._revive_mouse_layer()
+                self.statusBar().showMessage("Paracadute attivato: overlay ricreato", 2000)
+            self._shortcut_panic.activated.connect(_panic)
+
+
+            if self.playlist:
+                self.play_current()
+            else:
+                self.statusBar().showMessage("Nessun file/playlist. Apri un file o usa i parametri.")
+
+        except Exception as e:
+            fatal("Impossibile inizializzare libVLC:\n\n" + ''.join(traceback.format_exception_only(type(e), e)))
+
+    def _load_cfg(self):
+        cfg_path = APP_DIR / "MF_Player.cfg.json"
+        if cfg_path.exists():
+            try: return json.loads(cfg_path.read_text(encoding="utf-8"))
+            except Exception: return {}
+        return {}
+
+    def _save_cfg_now(self):
+        cfg_path = APP_DIR / "MF_Player.cfg.json"
+        cfg = {
+            "volume": int(self.volume.value()),
+            "autonext": bool(self._autonext),
+            "autosubs": bool(self._auto_extsubs),
+            "aspect": getattr(self, "_aspect", "auto"),
+
+        }
+        try:
+            ba = self.saveGeometry()
+            cfg["geometry"] = bytes(ba.toHex()).decode("ascii")
+        except Exception:
+            pass
+        try:
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _restore_cfg(self):
+        if "volume" in self._cfg:
+            v = max(0, min(self.volume.maximum(), int(self._cfg.get("volume", 90))))
+            self.volume.setValue(v)
+            if hasattr(self, "vol_bar"): 
+                self.vol_bar.set_value(v)
+            if hasattr(self, "lbl_vol"):
+                self.lbl_vol.setText(f"{v}%")
+
+        if "autonext" in self._cfg:
+            self._autonext = bool(self._cfg.get("autonext", True))
+        if "autosubs" in self._cfg:
+            self._auto_extsubs = bool(self._cfg.get("autosubs", True))
+        geom_hex = self._cfg.get("geometry")
+        if "aspect" in self._cfg:
+            self._aspect = self._cfg.get("aspect", "auto")
+            # allinea le spunte del menu se già costruito
+            try:
+                for act in self.m_aspect.actions():
+                    act.setChecked(act.data() == self._aspect)
+            except Exception:
+                pass
+
+        if geom_hex:
+            try:
+                ba = QByteArray.fromHex(geom_hex.encode("ascii"))
+                self.restoreGeometry(ba)
+            except Exception:
+                pass
+    def _load_watch_history(self) -> dict:
+        try:
+            if WATCH_PATH.exists():
+                return json.loads(WATCH_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return {}
+
+    def _save_watch_history(self):
+        try:
+            WATCH_PATH.write_text(
+                json.dumps(self._watch_history, indent=2, ensure_ascii=False),
+                encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    def _series_key_for_item(self, it: dict) -> str:
+        # Chiave “serie”: usa it["series"] se presente, altrimenti il nome cartella superiore
+        series = (it.get("series") or "").strip()
+        if series:
+            return series
+        try:
+            return Path(it["path"]).resolve().parent.name or "(Senza serie)"
+        except Exception:
+            return "(Senza serie)"
+
+    def _record_last_watched(self, it: dict):
+        key = self._series_key_for_item(it)
+        rec = {
+            "series": it.get("series") or "",
+            "season": it.get("season"),
+            "episode": it.get("episode"),
+            "title": it.get("title") or Path(it.get("path","")).name,
+            "path": str(Path(it.get("path","")).resolve()),
+            "saved_at": datetime.now().isoformat(timespec="seconds")
+        }
+        self._watch_history[key] = rec
+        self._save_watch_history()
+        try:
+            self.statusBar().showMessage(
+                f"Segnato ultimo visto: {(rec.get('series') or key)} — {rec.get('title')}", 2500
+            )
+        except Exception:
+            pass
+
+    def _maybe_mark_last_watched(self, trigger: str = ""):
+        """
+        Se la riproduzione ha superato l'85%, registra 'ultimo visto' per la puntata corrente.
+        Esegue una sola volta per episodio (idempotente).
+        """
+        if getattr(self, "_lastwatch_committed", False):
+            return
+        try:
+            t = self.mediaplayer.get_time() or -1       # ms
+            d = self.mediaplayer.get_length() or -1     # ms
+            if t < 0 or d <= 0:
+                return
+            if (t / d) >= 0.85:
+                self._passed_85 = True
+                if self.playlist and 0 <= self.index < len(self.playlist):
+                    try:
+                        self._record_last_watched(self.playlist[self.index])
+                    except Exception:
+                        pass
+                self._lastwatch_committed = True
+                try:
+                    log(f"[lastwatched] committed at {t}/{d} ({t/d:.3%}) trigger={trigger}")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+
+    def _goto_last_watched_series(self):
+        if not self.playlist:
+            QMessageBox.information(self, "Nessuna playlist", "Apri una serie o una scaletta prima.")
+            return
+        # Serie dall’elemento corrente (o dalla cartella)
+        cur = self.playlist[self.index]
+        key = self._series_key_for_item(cur)
+        rec = self._watch_history.get(key)
+        if not rec:
+            QMessageBox.information(self, "Nessun segnalibro", f"Nessun episodio segnato per “{key}”.")
+            return
+
+        # Cerca per path esatto
+        target_idx = -1
+        try:
+            norm_rec = Path(rec.get("path","")).resolve().as_posix()
+        except Exception:
+            norm_rec = ""
+        for i, it in enumerate(self.playlist):
+            try:
+                if Path(it.get("path","")).resolve().as_posix() == norm_rec:
+                    target_idx = i; break
+            except Exception:
+                pass
+
+        # In alternativa, match per Stagione/Episodio
+        if target_idx < 0 and (rec.get("season") is not None and rec.get("episode") is not None):
+            for i, it in enumerate(self.playlist):
+                if it.get("season") == rec["season"] and it.get("episode") == rec["episode"]:
+                    target_idx = i; break
+
+        if target_idx < 0:
+            QMessageBox.information(
+                self, "Non trovato",
+                "L’ultimo visto non è nella scaletta corrente.\nApri la serie corretta o la playlist completa."
+            )
+            return
+
+        self.index = target_idx
+        self.play_current()
+
+
+    def _inhibit_sleep(self, enable: bool):
+        """
+        Previene lo spegnimento del monitor e lo sleep di sistema su Windows
+        mentre il video è in riproduzione. NOP su altri OS.
+        """
+        try:
+            if os.name != "nt":
+                return
+            import ctypes
+            ES_CONTINUOUS       = 0x80000000
+            ES_SYSTEM_REQUIRED  = 0x00000001
+            ES_DISPLAY_REQUIRED = 0x00000002
+            if enable:
+                if not getattr(self, "_awake", False):
+                    ctypes.windll.kernel32.SetThreadExecutionState(
+                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                    )
+                    self._awake = True
+            else:
+                if getattr(self, "_awake", False):
+                    ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+                    self._awake = False
+        except Exception as e:
+            try:
+                log(f"[WARN] _inhibit_sleep: {e}")
+            except Exception:
+                pass
+    
+    # -------- Velocità di riproduzione --------
+    def _apply_rate(self, rate: float):
+        self._pending_rate = float(rate)
+        try:
+            if getattr(self, "mediaplayer", None):
+                self.mediaplayer.set_rate(self._pending_rate)
+                self.statusBar().showMessage(f"Velocità {self._pending_rate:.2f}x", 1500)
+                # OSD velocità a video
+                try:
+                    self._show_rate_hint(f"{self._pending_rate:.2f}×")
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+    def rate_up(self):
+        try:
+            self._rate_idx = min(len(self._rates) - 1, self._rate_idx + 1)
+            self._apply_rate(self._rates[self._rate_idx])
+        except Exception:
+            pass
+
+    def rate_down(self):
+        try:
+            self._rate_idx = max(0, self._rate_idx - 1)
+            self._apply_rate(self._rates[self._rate_idx])
+        except Exception:
+            pass
+
+    def _apply_aspect_current(self):
+        """Applica il rapporto d'aspetto scelto al player corrente."""
+        try:
+            # 0 = auto-fit della finestra; lo lasciamo sempre
+            self.mediaplayer.video_set_scale(0.0)
+        except Exception:
+            pass
+        try:
+            ar = None if getattr(self, "_aspect", "auto") == "auto" else str(self._aspect)
+            # None = reset automatico per libVLC
+            self.mediaplayer.video_set_aspect_ratio(ar)
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(50, self._place_overlay)
+            QTimer.singleShot(100, self._raise_overlay)
+
+        except Exception:
+            pass
+
+    def _choose_aspect(self, key: str):
+        """Handler dal menù: salva, applica e sincronizza le spunte."""
+        self._aspect = key
+        self._apply_aspect_current()
+        # Spunte del menu in alto
+        try:
+            for act in self.m_aspect.actions():
+                act.setChecked(act.data() == key)
+        except Exception:
+            pass
+        # Messaggio di servizio
+        try:
+            lab = self._aspect_labels.get(key, key)
+            self.statusBar().showMessage(f"Rapporto d'aspetto: {lab}", 1500)
+        except Exception:
+            pass
+
+
+    def toggle_fullscreen(self):
+            """Alterna tra finestra e vero fullscreen con controlli auto-hide."""
+            if getattr(self, "_fs", False):
+                self._exit_fullscreen()
+            else:
+                self._enter_fullscreen()
+
+
+    def _ensure_vlc_instance(self):
+        log("Creazione istanza libVLC…")
+        self.instance = vlc.Instance("--no-video-title-show", "--sub-autodetect-file", "--quiet")
+        self.mediaplayer = self.instance.media_player_new()
+        em = self.mediaplayer.event_manager()
+        em.event_attach(vlc.EventType.MediaPlayerEndReached, self._on_end_reached)
+        em.event_attach(vlc.EventType.MediaPlayerPlaying, self._on_playing)
+
+        # 🔒 Aggancia subito il player al widget video
+        self._embed_video()
+
+        log("Istanza libVLC OK.")
+
+
+        
+    def _recreate_player(self):
+        """Chiude e ricrea il media player, riagganciando eventi e re-embeddando l'hwnd."""
+        try:
+            if getattr(self, "mediaplayer", None):
+                try:
+                    self.mediaplayer.stop()
+                except Exception:
+                    pass
+                try:
+                    self.mediaplayer.release()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        self.mediaplayer = self.instance.media_player_new()
+        em = self.mediaplayer.event_manager()
+        em.event_attach(vlc.EventType.MediaPlayerEndReached, self._on_end_reached)
+        em.event_attach(vlc.EventType.MediaPlayerPlaying, self._on_playing)
+
+        # 🔒 Ri-aggancia subito all’hwnd del video_frame
+        self._embed_video()
+
+        try:
+            self.mediaplayer.audio_set_volume(int(self.volume.value()))
+        except Exception:
+            pass
+
+        
+    def _raise_overlay(self):
+        try:
+            if hasattr(self, "_ov") and self._ov and self.video_frame.isVisible():
+                tl = self.video_frame.mapToGlobal(self.video_frame.rect().topLeft())
+                self._ov.setGeometry(tl.x(), tl.y(), self.video_frame.width(), self.video_frame.height())
+                # assicura topmost e visibile
+                self._ov.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+                self._ov.show()
+                self._ov.raise_()
+        except Exception as e:
+            log(f"[WARN] raise overlay: {e}")
+
+            
+    def _place_overlay(self):
+        try:
+            if hasattr(self, "_ov") and self._ov and self.video_frame.isVisible():
+                tl = self.video_frame.mapToGlobal(self.video_frame.rect().topLeft())
+                self._ov.setGeometry(tl.x(), tl.y(), self.video_frame.width(), self.video_frame.height())
+                self._ov.raise_()
+                self._ov.show()
+        except Exception as e:
+            log(f"[WARN] place overlay: {e}")
+            
+        def _revive_mouse_layer(self):
+            """Ricrea l'overlay dei click/drag se dovesse perdere eventi (paracadute)."""
+            try:
+                if hasattr(self, "_ov") and self._ov:
+                    self._ov.hide()
+                    self._ov.deleteLater()
+            except Exception:
+                pass
+            # ricrea l'overlay con gli stessi callback
+            try:
+                self._ov = _TopOverlay(
+                    self.video_frame,
+                    on_dbl=self.toggle_fullscreen,
+                    on_ctx=self._show_context_menu,
+                    on_move=self._on_overlay_mouse_move,
+                    on_wheel=self.change_volume,
+                    on_click=self.toggle_play
+                )
+                self._ov.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+                self._place_overlay()
+                self._raise_overlay()
+            except Exception:
+                pass
+
+            
+            
+    def _overlay_should_be_visible(self) -> bool:
+        try:
+            # Visibile solo se: finestra visibile, non minimizzata, ATTIVA, e frame video visibile
+            return (
+                self.isVisible()
+                and not (self.windowState() & Qt.WindowMinimized)
+                and self.isActiveWindow()
+                and self.video_frame.isVisible()
+            )
+        except Exception:
+            return False
+            
+    def _set_overlay_passthrough(self, enabled: bool):
+        try:
+            if hasattr(self, "_ov") and self._ov:
+                self._ov.setAttribute(Qt.WA_TransparentForMouseEvents, enabled)
+        except Exception:
+            pass
+
+
+
+
+    def _sync_overlay_visibility(self):
+        """Mostra/nasconde/posiziona l'overlay solo quando serve,
+        così non 'blocca' click sotto l'area del player se il player non è attivo/minimizzato."""
+        try:
+            if not hasattr(self, "_ov") or not self._ov:
+                return
+            if self._overlay_should_be_visible():
+                tl = self.video_frame.mapToGlobal(self.video_frame.rect().topLeft())
+                self._ov.setGeometry(tl.x(), tl.y(), self.video_frame.width(), self.video_frame.height())
+                self._ov.show()
+                self._ov.raise_()
+            else:
+                self._ov.hide()
+        except Exception as e:
+            log(f"[WARN] _sync_overlay_visibility: {e}")
+
+    def _overlay_keepalive_tick(self):
+        try:
+            if not hasattr(self, "_ov") or not self._ov:
+                return
+            if self._overlay_should_be_visible():
+                # Siamo attivi → l’overlay può ricevere click
+                self._set_overlay_passthrough(False)
+                self._place_overlay()
+                self._raise_overlay()
+            else:
+                # Non attivi → nessuna interferenza
+                self._set_overlay_passthrough(True)
+                self._ov.hide()
+        except Exception:
+            pass
+
+
+    def closeEvent(self, e):
+        try:
+            # nuovo: segna ultimo visto se oltre 85%
+            try:
+                self._maybe_mark_last_watched(trigger="close")
+            except Exception:
+                pass
+
+            self._inhibit_sleep(False)
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_ov") and self._ov:
+                self._ov.hide()
+                self._ov.deleteLater()
+        except Exception:
+            pass
+        super().closeEvent(e)
+
+
+    # -------- Menù --------
+    def _build_menu(self):
+        mb = self.menuBar()
+
+        m_file = mb.addMenu("File")
+        self.act_open = QAction("Apri file…", self);         self.act_open.triggered.connect(self.open_file_dialog)
+        self.act_sub  = QAction("Carica sottotitoli…", self); self.act_sub.triggered.connect(self.load_external_subs)
+        self.act_exit = QAction("Esci", self);               self.act_exit.triggered.connect(self.close)
+        m_file.addActions([self.act_open, self.act_sub]); m_file.addSeparator(); m_file.addAction(self.act_exit)
+
+        self.m_play = mb.addMenu("Riproduzione")
+        self.act_prev_ep = QAction("Episodio precedente", self); self.act_prev_ep.triggered.connect(self.prev_track)
+        self.act_back10  = QAction("Indietro 10s", self);        self.act_back10.triggered.connect(lambda: self.jump_ms(-10000))
+        self.act_play    = QAction("Play/Pausa", self);          self.act_play.triggered.connect(self.toggle_play)
+        self.act_stop    = QAction("Stop", self);                self.act_stop.triggered.connect(self.stop)
+        self.act_fwd10   = QAction("Avanti 10s", self);          self.act_fwd10.triggered.connect(lambda: self.jump_ms(10000))
+        self.act_next_ep = QAction("Episodio successivo", self); self.act_next_ep.triggered.connect(self.next_track)
+        self.act_autonext = QAction("Autoplay episodio successivo", self, checkable=True); self.act_autonext.setChecked(True)
+        self.act_autonext.toggled.connect(lambda v: setattr(self, "_autonext", bool(v)))
+        self.m_play.addActions([self.act_prev_ep, self.act_back10, self.act_play, self.act_stop, self.act_fwd10, self.act_next_ep])
+        self.m_play.addSeparator(); self.m_play.addAction(self.act_autonext)
+        # — Ultimo visto (serie) —
+        self.act_goto_last = QAction("Vai all'ultimo visto (serie)", self)
+        self.act_goto_last.setShortcut(QKeySequence("Ctrl+R"))
+        self.act_goto_last.setShortcutContext(Qt.ApplicationShortcut)
+        self.act_goto_last.triggered.connect(self._goto_last_watched_series)
+        self.m_play.addSeparator()
+        self.m_play.addAction(self.act_goto_last)
+
+
+        self.m_tracks = mb.addMenu("Tracce")
+        self.act_auto_extsubs = QAction("Carica automaticamente SUB esterni", self, checkable=True)
+        self.act_auto_extsubs.setChecked(True)
+        self.act_auto_extsubs.toggled.connect(lambda v: setattr(self, "_auto_extsubs", bool(v)))
+        self.menu_audio = QMenu("Audio", self.m_tracks)
+        self.menu_subs  = QMenu("Sottotitoli", self.m_tracks)
+        self.m_tracks.addMenu(self.menu_audio); self.m_tracks.addMenu(self.menu_subs)
+        self.m_tracks.addSeparator(); self.m_tracks.addAction(self.act_auto_extsubs)
+
+        # ⬇️ AGGIUNTE (queste 3 righe)
+        self.m_tracks.aboutToShow.connect(self._refresh_tracks_menu)
+        self.menu_audio.aboutToShow.connect(self._refresh_tracks_menu)
+        self.menu_subs.aboutToShow.connect(self._refresh_tracks_menu)
+
+        m_view = mb.addMenu("Visualizza")
+        self.act_full = QAction("Schermo intero (F)", self)
+        self.act_full.triggered.connect(self.toggle_fullscreen)
+        self.act_full.setShortcuts([QKeySequence("F"), QKeySequence("F11"), QKeySequence("Esc")])
+        self.act_full.setShortcutContext(Qt.ApplicationShortcut)
+        self.act_queue = QAction("Scaletta", self, checkable=True)
+        self.act_queue.setChecked(False)
+        self.act_queue.toggled.connect(self._toggle_queue)
+        self.act_queue.setShortcut(QKeySequence("Ctrl+L"))
+        self.act_queue.setShortcutContext(Qt.ApplicationShortcut)
+        
+        m_view = mb.addMenu("Visualizza")
+        self.act_full = QAction("Schermo intero (F)", self)
+        self.act_full.triggered.connect(self.toggle_fullscreen)
+        self.act_full.setShortcuts([QKeySequence("F"), QKeySequence("F11"), QKeySequence("Esc")])
+        self.act_full.setShortcutContext(Qt.ApplicationShortcut)
+        self.act_queue = QAction("Scaletta", self, checkable=True)
+        self.act_queue.setChecked(False)
+        self.act_queue.toggled.connect(self._toggle_queue)
+        self.act_queue.setShortcut(QKeySequence("Ctrl+L"))
+        self.act_queue.setShortcutContext(Qt.ApplicationShortcut)
+
+        m_view.addAction(self.act_full)
+        m_view.addAction(self.act_queue)
+
+        # ⬇️ NUOVO: Informazioni file…
+        self.act_info = QAction("Informazioni file…", self)
+        self.act_info.triggered.connect(self._show_media_info_dialog)
+        m_view.addAction(self.act_info)
+
+        # --- Rapporto d'aspetto ---
+        self.m_aspect = QMenu("Rapporto d'aspetto", self)
+        ...
+
+
+        m_view.addAction(self.act_full)
+        m_view.addAction(self.act_queue)
+                # --- Rapporto d'aspetto ---
+        self.m_aspect = QMenu("Rapporto d'aspetto", self)
+        self.grp_aspect = QActionGroup(self); self.grp_aspect.setExclusive(True)
+
+        def _add_aspect_action(key, label):
+            act = QAction(label, self, checkable=True)
+            act.setData(key)
+            act.setChecked(key == getattr(self, "_aspect", "auto"))
+            act.triggered.connect(lambda _=False, k=key: self._choose_aspect(k))
+            self.m_aspect.addAction(act)
+            self.grp_aspect.addAction(act)
+
+        for k, lab in self._aspect_labels.items():
+            _add_aspect_action(k, lab)
+
+        m_view.addMenu(self.m_aspect)
+
+
+
+    def _show_context_menu(self, pos):
+        # Mostra il menù tasto destro sopra l'area video
+        global_pos = self.video_frame.mapToGlobal(pos)
+        menu = QMenu(self)
+
+        # Riproduzione
+        menu.addAction(self.act_play)
+        menu.addAction(self.act_stop)
+        menu.addSeparator()
+        menu.addAction(self.act_back10)
+        menu.addAction(self.act_fwd10)
+        menu.addSeparator()
+        menu.addAction(self.act_prev_ep)
+        menu.addAction(self.act_next_ep)
+
+        # Tracce (clono le azioni per non “strappare” i menu originali)
+        menu.addSeparator()
+        audio_tmp = QMenu("Audio", menu)
+        audio_tmp.addActions(self.menu_audio.actions())
+        menu.addMenu(audio_tmp)
+
+        subs_tmp = QMenu("Sottotitoli", menu)
+        subs_tmp.addActions(self.menu_subs.actions())
+        menu.addMenu(subs_tmp)
+                # Rapporto d'aspetto (clonato dal menù in alto)
+        aspect_tmp = QMenu("Rapporto d'aspetto", menu)
+        aspect_tmp.addActions(self.m_aspect.actions())
+        menu.addMenu(aspect_tmp)
+
+
+
+        # Fullscreen + file/sottotitoli esterni
+        menu.addSeparator()
+        menu.addAction(self.act_full)    # vedi punto 3 qui sotto
+        menu.addSeparator()
+        menu.addAction(self.act_open)
+        menu.addAction(self.act_sub)
+        
+                # Fullscreen + file/sottotitoli esterni
+        menu.addSeparator()
+        menu.addAction(self.act_full)
+        menu.addSeparator()
+        menu.addAction(self.act_open)
+        menu.addAction(self.act_sub)
+
+        # ⬇️ NUOVO: Informazioni file…
+        menu.addSeparator()
+        menu.addAction(self.act_info)
+
+        menu.exec(global_pos)
+
+
+        menu.exec(global_pos)
+
+    # -------- UI --------
+    def _build_ui(self):
+        # --- Area video ---
+        self.video_frame = QWidget(self)
+        # Assicura un handle nativo stabile su Windows
+        self.video_frame.setAttribute(Qt.WA_NativeWindow, True)
+        # Crea subito il winId così possiamo passararlo a VLC senza aspettare show()
+        _ = self.video_frame.winId()
+
+        self.video_frame.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.video_frame.setAcceptDrops(True)
+        # (opzionale) fondo nero per evitare “flash” grigi in FS
+        self.video_frame.setStyleSheet("background: black;")
+
+        # (Manteniamo il label titolo ma NON lo aggiungiamo al layout per non occupare spazio)
+        self.lbl_title = QLabel("")
+        self.lbl_title.setStyleSheet("font-weight:600;")
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.hide()
+
+        # --- Pulsanti rotondi (ordine richiesto) ---
+        style = self.style()
+        text_color = self.palette().color(QPalette.WindowText)
+
+        self.btn_prev_ep = QToolButton();      style_round_button(self.btn_prev_ep, size=44)
+        self.btn_prev_ep.setIcon(style.standardIcon(QStyle.SP_MediaSkipBackward))
+        self.btn_prev_ep.setToolTip("Episodio precedente"); self.btn_prev_ep.clicked.connect(self.prev_track)
+
+        self.btn_back10 = QToolButton();       style_round_button(self.btn_back10, size=44)
+        self.btn_back10.setIcon(circular_seek_icon("back", 44, "10", text_color))
+        self.btn_back10.setToolTip("Indietro 10s"); self.btn_back10.clicked.connect(lambda: self.jump_ms(-10000))
+
+        self.btn_play = QToolButton();         style_round_button(self.btn_play, size=50)
+        self.icon_play  = style.standardIcon(QStyle.SP_MediaPlay)
+        self.icon_pause = style.standardIcon(QStyle.SP_MediaPause)
+        self.btn_play.setIcon(self.icon_play)
+        self.btn_play.setToolTip("Play/Pausa"); self.btn_play.clicked.connect(self.toggle_play)
+
+        self.btn_stop = QToolButton();         style_round_button(self.btn_stop, size=44)
+        self.btn_stop.setIcon(style.standardIcon(QStyle.SP_MediaStop))
+        self.btn_stop.setToolTip("Stop"); self.btn_stop.clicked.connect(self.stop)
+
+        self.btn_fwd10 = QToolButton();        style_round_button(self.btn_fwd10, size=44)
+        self.btn_fwd10.setIcon(circular_seek_icon("fwd", 44, "10", text_color))
+        self.btn_fwd10.setToolTip("Avanti 10s"); self.btn_fwd10.clicked.connect(lambda: self.jump_ms(10000))
+
+        self.btn_next_ep = QToolButton();      style_round_button(self.btn_next_ep, size=44)
+        self.btn_next_ep.setIcon(style.standardIcon(QStyle.SP_MediaSkipForward))
+        self.btn_next_ep.setToolTip("Episodio successivo"); self.btn_next_ep.clicked.connect(self.next_track)
+
+         
+        # Manteniamo l'attributo per compatibilità, ma non lo usiamo (lo nascondiamo)
+        self.lbl_vol = QLabel("90%")
+        self.lbl_vol.hide()
+
+        # --- Barra tempo e seek ---
+        self.lbl_time = QLabel("00:00 / 00:00")
+        self.slider   = QSlider(Qt.Horizontal); self.slider.setRange(0, 1000)
+        self.slider.setTracking(True)  # emette sliderMoved durante il drag (di solito è già True)
+
+        # Etichetta flottante per mostrare il tempo mentre trascini
+        self._seek_hint = QLabel(self)
+        self._seek_hint.setObjectName("seekHint")
+        self._seek_hint.setVisible(False)
+        self._seek_hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._seek_hint.setStyleSheet("""
+            QLabel#seekHint {
+                background: rgba(0,0,0,200);
+                color: white;
+                border: 1px solid rgba(255,255,255,90);
+                border-radius: 6px;
+                padding: 2px 6px;
+                font-weight: 600;
+            }
+        """)
+
+        # --- Layout radice ---
+        root = QWidget(); self.setCentralWidget(root)
+        # Niente status bar = zero spazio sotto
+        try:
+            self.statusBar().setVisible(False)
+            self.statusBar().setSizeGripEnabled(False)  # evita riserva spazio del grip
+        except Exception:
+            pass
+
+        v = QVBoxLayout(root)
+        v.setContentsMargins(0, 0, 0, 0)   # top=0 → niente “spazio fantasma”
+        v.setSpacing(0)
+        self._root_layout = v  # <— serve al fullscreen per azzerare/ripristinare i margini
+        # --- Banner ripresa (nascosto) ---
+        self._resume_bar = QWidget()
+        self._resume_bar.setVisible(False)
+        rb = QHBoxLayout(self._resume_bar)
+        rb.setContentsMargins(8, 6, 8, 6); rb.setSpacing(8)
+        self._resume_bar.setStyleSheet(
+            "background: #FFF4C2; border-bottom: 1px solid #E6D48A; font-weight: 600;"
+        )
+        self._resume_lbl = QLabel("Riprendere da 00:00?")
+        self._btn_resume_yes = QPushButton("Continua")
+        self._btn_resume_no  = QPushButton("Dall'inizio")
+        self._btn_resume_close = QToolButton(); self._btn_resume_close.setText("×")
+        self._btn_resume_close.setToolTip("Chiudi")
+        rb.addWidget(self._resume_lbl, 1)
+        rb.addWidget(self._btn_resume_yes); rb.addWidget(self._btn_resume_no); rb.addWidget(self._btn_resume_close)
+
+        # posiziona il banner in cima alla finestra
+        v.addWidget(self._resume_bar, 0)
+
+        # SOLO area video (niente lbl_title in alto)
+        # Contenitore centrale orizzontale: video + (opzionale) scaletta
+        central = QWidget()
+        ch = QHBoxLayout(central)
+        ch.setContentsMargins(0, 0, 0, 0)
+        ch.setSpacing(0)
+        ch.addWidget(self.video_frame, 1)
+        self.queue_panel = self._build_queue_ui()
+        self.queue_panel.hide()
+        ch.addWidget(self.queue_panel, 0)
+        v.addWidget(central, 1)
+
+        # -- Contenitore unico dei controlli (facile da nascondere in FS) --
+        self.ctrl_wrap = QWidget()
+        cw = QVBoxLayout(self.ctrl_wrap)
+        cw.setContentsMargins(0, 0, 0, 0)
+        cw.setSpacing(0)
+        
+        self._btn_resume_yes.clicked.connect(self._resume_continue)
+        self._btn_resume_no.clicked.connect(self._resume_from_start)
+        self._btn_resume_close.clicked.connect(self._hide_resume_banner)
+
+
+        # Riga pulsanti centrati + volume a destra
+        # --- ORDINE NUOVO: prima la barra di avanzamento, poi i pulsanti ---
+
+        # Riga seekbar (SOPRA)
+        bar = QHBoxLayout()
+        bar.setContentsMargins(6, 0, 6, 0)  # margini piccoli
+        bar.setSpacing(2)                    # pochissima aria tra elementi
+
+        # Tempo trascorso (sinistra) — niente minWidth
+        self.lbl_elapsed = QLabel("00:00")
+        self.lbl_elapsed.setStyleSheet("color:#222;")  # scuro come volevi
+        self.lbl_elapsed.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_elapsed.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        bar.addWidget(self.lbl_elapsed)
+
+        # Slider (al centro, espande)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 1000)
+        self.slider.setTracking(True)
+        bar.addWidget(self.slider, 1)  # stretch 1 = si prende tutto lo spazio
+
+        # Tempo totale (destra) — niente minWidth
+        self.lbl_total = QLabel("00:00")
+        self.lbl_total.setStyleSheet("color:#222;")
+        self.lbl_total.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.lbl_total.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+        bar.addWidget(self.lbl_total)
+
+        cw.addLayout(bar)
+
+        # Riga pulsanti (SOTTO)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 8, 0)
+        row.setSpacing(6)
+        row.addStretch(1)
+        for b in (self.btn_prev_ep, self.btn_back10, self.btn_play, self.btn_stop, self.btn_fwd10, self.btn_next_ep):
+            row.addWidget(b)
+        row.addStretch(1)
+        # Pulsante Mute (stile rotondo come gli altri)
+        self.btn_mute = QToolButton()
+        self.btn_mute.setCheckable(True)
+        self.btn_mute.setIcon(self.style().standardIcon(QStyle.SP_MediaVolume))
+        self.btn_mute.toggled.connect(self._toggle_mute)
+
+        # niente rettangolo di hover: stesso stile rotondo degli altri
+        style_round_button(self.btn_mute, size=40)
+        self.btn_mute.setAutoRaise(False)          # disattiva l'hover “a pannello” rettangolare
+        self.btn_mute.setFocusPolicy(Qt.NoFocus)   # niente rettangolo di focus
+
+        #row.addWidget(self.btn_mute)
+        #row.setAlignment(self.btn_mute, Qt.AlignVCenter)
+
+
+        # Backend volume nascosto (manteniamo scorciatoie/salvataggio)
+        self.volume = QSlider(Qt.Horizontal)
+        self.volume.setRange(0, 120)
+        self.volume.setValue(90)
+        self.volume.hide()  # ← elimina la barra blu
+
+        # Indicatore triangolare tipo VLC (occupa lo spazio dello slider)
+        self.vol_bar = _VolInline(maxval=self.volume.maximum())
+        self.vol_bar.set_value(self.volume.value())
+        self.vol_bar.setFixedWidth(70)     # lunghezza barra volume 
+        self.vol_bar.setFixedHeight(40)    # altezza barra volume 
+        #row.setAlignment(self.vol_bar, Qt.AlignVCenter)
+
+        #row.addWidget(self.vol_bar, 0)     # non farla espandere
+
+        # Drag/click sul triangolo → aggiorna il backend, che a sua volta chiama _set_volume
+        self.vol_bar.valueChanged.connect(self.volume.setValue)
+        # --- Cluster compatto Mute + Rampa ---
+        vol_cluster = QWidget()
+        volh = QHBoxLayout(vol_cluster)
+        volh.setContentsMargins(0, 0, 0, 0)
+        volh.setSpacing(2)                    # metti 0 se li vuoi “attaccati”
+        volh.addWidget(self.btn_mute)
+        volh.addWidget(self.vol_bar)
+        volh.setAlignment(Qt.AlignVCenter)
+
+        row.addWidget(vol_cluster)
+        row.setAlignment(vol_cluster, Qt.AlignVCenter)
+
+
+        cw.addLayout(row)
+
+        v.addWidget(self.ctrl_wrap)
+
+        # Signals locali
+        self.slider.sliderPressed.connect(self._slider_pressed)
+        self.slider.sliderReleased.connect(self._slider_released)
+        self.slider.sliderMoved.connect(self._slider_moved)
+        self.volume.valueChanged.connect(self._set_volume)
+
+        # Icona finestra (MF_Player.ico se presente)
+        ico = APP_DIR / "MF_Player.ico"
+        if ico.exists():
+            self.setWindowIcon(QIcon(str(ico)))
+
+        # --- Auto-hide controlli per fullscreen ---
+        self._fs = False
+        self._fs_hide_timer = QTimer(self)
+        self._fs_hide_timer.setSingleShot(True)
+        self._fs_hide_timer.timeout.connect(self._fs_hide_controls)
+
+        # Mouse move per far riapparire i controlli quando serve
+        self.video_frame.setMouseTracking(True)
+        # (utile se vuoi che anche le zone non video riattivino i controlli)
+        if self.centralWidget():
+            # Mouse move per far riapparire i controlli quando serve
+            self.video_frame.setMouseTracking(True)
+            if self.centralWidget():
+                self.centralWidget().setMouseTracking(True)
+            self.setMouseTracking(True)  # mouse move anche sulla finestra
+            self.video_frame.setContextMenuPolicy(Qt.CustomContextMenu)
+            self.video_frame.customContextMenuRequested.connect(self._show_context_menu)
+            # Overlay top-level trasparente che copre l'area video
+               
+            self._ov = _TopOverlay(
+                self.video_frame,
+                on_dbl=self.toggle_fullscreen,
+                on_ctx=self._show_context_menu,
+                on_move=self._on_overlay_mouse_move,
+                on_wheel=self.change_volume,
+                on_click=self.toggle_play          # singolo click = Play/Pausa
+            )
+            self._ov.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+
+            # === OSD velocità (sovraimpressione centrale) ===
+            self._rate_hint_parent = self._ov
+            self._rate_hint = QLabel(self._rate_hint_parent)
+            self._rate_hint.hide()
+            self._rate_hint.setStyleSheet(
+                "background:rgba(0,0,0,140); color:white; border-radius:8px; "
+                "padding:8px 12px; font: bold 22px 'Segoe UI';"
+            )
+            
+                    # === HUD Volume stile VLC ===
+            self._vol_hud = _VolHud(self._ov, maxval=self.volume.maximum())
+            self._vol_hud.hide()
+            self._vol_timer = QTimer(self)
+            self._vol_timer.setSingleShot(True)
+            self._vol_timer.setInterval(900)        # visibile ~0.9s
+            self._vol_timer.timeout.connect(self._vol_hud.hide)
+            
+            # --- Keep-alive overlay: riallinea/riporta in top periodicamente ---
+            self._ov_keepalive = QTimer(self)
+            self._ov_keepalive.setInterval(750)  # ogni ~0.75s, leggero
+            self._ov_keepalive.timeout.connect(lambda: (
+                self._sync_overlay_visibility(),
+                self._overlay_keepalive_tick()
+            ))
+
+            self._ov_keepalive.start()
+
+
+            
+            self._rate_hint_timer = QTimer(self)
+            self._rate_hint_timer.setSingleShot(True)
+            self._rate_hint_timer.setInterval(1200)  # 1.2s visibile
+            self._rate_hint_timer.timeout.connect(self._hide_rate_hint)
+
+            self._place_overlay()
+           
+    # -------- Fullscreen helpers (controlli a scomparsa) --------
+    def _enter_fullscreen(self):
+        self._fs = True
+        # zero margini per riempire tutto
+        try:
+            self._saved_margins = self._root_layout.contentsMargins()
+            self._root_layout.setContentsMargins(0, 0, 0, 0)
+        except Exception:
+            pass
+        # nascondi menù + status + controlli
+        try: self.menuBar().setVisible(False)
+        except Exception: pass
+        try: self.statusBar().setVisible(False)
+        except Exception: pass
+        self.ctrl_wrap.hide()
+        self.video_frame.setFocusPolicy(Qt.StrongFocus)
+        self.video_frame.setFocus()
+
+        self.showFullScreen()
+        QTimer.singleShot(100, self._place_overlay)
+        QTimer.singleShot(200, self._raise_overlay)
+
+
+        self._fs_show_controls_temp()  # mostrali un attimo, poi spariscono
+        self.statusBar().showMessage("Fullscreen: muovi il mouse per i controlli", 2000)
+        
+        
+    def _on_overlay_mouse_move(self):
+        """Chiamato quando il mouse si muove sopra il video (overlay)."""
+        if self._fs:
+            self._fs_show_controls_temp(2500)   # FS: già gestisce hide cursore
+        else:
+            self._wnd_show_cursor_temp(1800)    # finestra: mostra ora, nascondi dopo
+
+    def _wnd_show_cursor_temp(self, ms: int = 1800):
+        """Mostra il cursore e programma l'hide dopo 'ms' se resti sull'area video."""
+        if self._fs:
+            return
+        try:
+            self.video_frame.unsetCursor()
+            self.unsetCursor()
+            if hasattr(self, "_ov") and self._ov:     
+                self._ov.unsetCursor()     
+        except Exception:
+            pass
+        try:
+            self._idle_hide_timer.start(ms)
+        except Exception:
+            pass
+
+    def _wnd_hide_cursor_if_idle(self):
+        """Nasconde il cursore solo se siamo in finestra e il mouse è sul video."""
+        try:
+            if self._fs:
+                return
+            # se finestra non attiva/minimizzata/overlay non visibile, non nascondere
+            if not self._overlay_should_be_visible():
+                return
+            gp = QCursor.pos()  # posizione globale
+            vr = self.video_frame.rect()
+            grect = QRect(self.video_frame.mapToGlobal(vr.topLeft()),
+                          self.video_frame.mapToGlobal(vr.bottomRight()))
+            if grect.contains(gp):
+                self.video_frame.setCursor(Qt.BlankCursor)  # nascondi sopra il video
+                if hasattr(self, "_ov") and self._ov:      
+                    self._ov.setCursor(Qt.BlankCursor)
+            else:
+                self.video_frame.unsetCursor()
+                if hasattr(self, "_ov") and self._ov:       
+                    self._ov.unsetCursor()                   
+        except Exception:
+            pass
+
+    def _exit_fullscreen(self):
+        self._fs = False
+        # ripristina margini
+        try:
+            m = getattr(self, "_saved_margins", None)
+            self._root_layout.setContentsMargins(m or self._root_layout.contentsMargins())
+        except Exception:
+            self._root_layout.setContentsMargins(0, 0, 0, 0)  # fallback senza spazi
+
+        # ripristina UI
+        try: self.menuBar().setVisible(True)
+        except Exception: pass
+        # NON riaprire la status bar
+        try:
+            sb = self.statusBar()
+            sb.clearMessage()
+            sb.setVisible(False)
+            sb.setSizeGripEnabled(False)  # niente “triangolino” e niente riserva di spazio
+        except Exception:
+            pass
+
+        self.ctrl_wrap.show()
+        self._fs_hide_timer.stop()
+        self.unsetCursor(); self.video_frame.unsetCursor()
+        try:
+            if hasattr(self, "_ov") and self._ov:
+                self._ov.unsetCursor()
+        except Exception:
+            pass
+
+        self.showNormal()
+        #self.statusBar().showMessage("Uscito dal fullscreen", 1500)
+
+    def _fs_hide_controls(self):
+        if not self._fs:
+            return
+        self._fs_hide_timer.stop()
+        self.ctrl_wrap.hide()
+        self.setCursor(Qt.BlankCursor)
+        self.video_frame.setCursor(Qt.BlankCursor)
+        if hasattr(self, "_ov") and self._ov:           
+            self._ov.setCursor(Qt.BlankCursor)
+
+    def _fs_show_controls_temp(self, ms: int = 3500):
+
+        if not self._fs:
+            return
+        # mostra e riavvia il conto alla rovescia
+        self._fs_hide_timer.stop()
+        self.ctrl_wrap.show()
+        self.unsetCursor()
+        self.video_frame.unsetCursor()
+        if hasattr(self, "_ov") and self._ov:           
+            self._ov.unsetCursor() 
+            self._fs_hide_timer.start(ms)
+
+    # ======= RIPRESA =======
+    def _load_resume_db(self) -> dict:
+        try:
+            if RESUME_PATH.exists():
+                return json.loads(RESUME_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        return {}
+
+    def _save_resume_db(self):
+        try:
+            RESUME_PATH.write_text(json.dumps(self._resume_db, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _set_resume_for(self, abs_path: str, pos_ms: int, length_ms: int | None):
+        try:
+            self._resume_db[abs_path] = {
+                "pos": int(max(0, pos_ms)),
+                "len": int(length_ms) if (length_ms and length_ms > 0) else None,
+                "saved_at": datetime.now().isoformat(timespec="seconds")
+            }
+            self._save_resume_db()
+        except Exception:
+            pass
+
+    def _clear_resume_for(self, abs_path: str):
+        try:
+            if abs_path in self._resume_db:
+                del self._resume_db[abs_path]
+                self._save_resume_db()
+        except Exception:
+            pass
+
+    def _maybe_offer_resume(self, abs_path: str):
+        """Mostra il banner se abbiamo una posizione valida per questo file."""
+        try:
+            rec = self._resume_db.get(abs_path)
+            if not rec: 
+                return
+            pos = int(rec.get("pos", 0))
+            if pos < 5000:  # meno di 5s = non ha senso proporre
+                return
+
+            # serve la durata per evitare di riprendere a fine file
+            length = self.mediaplayer.get_length() or int(rec.get("len") or 0)
+            if length <= 0:
+                # riprova tra poco finché VLC ha la durata
+                QTimer.singleShot(250, lambda: self._maybe_offer_resume(abs_path))
+                return
+
+            if pos >= max(0, length - 5000):  # se era praticamente finito, non proporre
+                return
+
+            self._resume_offer_ms = pos
+            self._resume_lbl.setText(f"Riprendere da {self._fmt_ms(pos)}?")
+            self._resume_bar.setVisible(True)
+        except Exception:
+            pass
+
+    def _hide_resume_banner(self):
+        self._resume_bar.setVisible(False)
+        self._resume_offer_ms = None
+
+    def _resume_continue(self):
+        try:
+            if self._resume_offer_ms is not None:
+                self.mediaplayer.set_time(int(self._resume_offer_ms))
+                # se era in pausa, metti play e rimetti l'aspect ratio/velocità
+                self.mediaplayer.play()
+                try: self.mediaplayer.set_rate(float(getattr(self, '_pending_rate', 1.0)))
+                except Exception: pass
+                QTimer.singleShot(60, self._apply_aspect_current)
+        except Exception:
+            pass
+        self._hide_resume_banner()
+
+    def _resume_from_start(self):
+        # opzionale: azzera la posizione salvata per questo file
+        try:
+            if self._cur_path:
+                self._clear_resume_for(self._cur_path)
+        except Exception:
+            pass
+        self._hide_resume_banner()
+
+
+    # -------- Playback --------
+    def _embed_video(self):
+        """Ancora il rendering VLC dentro self.video_frame."""
+        try:
+            if not getattr(self, "mediaplayer", None):
+                return
+            wid = int(self.video_frame.winId())  # hwnd su Windows
+            if sys.platform.startswith("win"):
+                self.mediaplayer.set_hwnd(wid)
+            elif sys.platform.startswith("linux"):
+                self.mediaplayer.set_xwindow(wid)
+            elif sys.platform == "darwin":
+                # su macOS servirebbe l'NSView; lasciamo NOP se non disponibile
+                pass
+        except Exception:
+            pass
+
+
+    def play_current(self):
+        try:
+            if not self.playlist or not (0 <= self.index < len(self.playlist)):
+                return
+
+            # reset flag fine/stop
+            self._ending = False
+            self._ended_fired = False
+            self._manual_stop = False
+            # reset flag “85%”
+            self._passed_85 = False
+            self._lastwatch_committed = False
+
+            it = self.playlist[self.index]
+            fpath = Path(it["path"]).resolve()
+            if not fpath.exists():
+                QMessageBox.warning(self, "File mancante", f"Il file non esiste:\n{fpath}")
+                return
+
+            media = self.instance.media_new(str(fpath))
+            self.mediaplayer.set_media(media)
+
+            # 🔒 Assicurati che sia ancorato PRIMA di partire
+            self._embed_video()
+
+            self.mediaplayer.play()
+            self._cur_path = str(fpath)
+            self.btn_play.setIcon(self.icon_pause)
+            self.statusBar().showMessage(f"Riproduzione: {fpath.name}", 2000)
+
+            QTimer.singleShot(80, self._apply_aspect_current)
+            QTimer.singleShot(100, self._place_overlay)
+            QTimer.singleShot(120, self._raise_overlay)
+        except Exception as e:
+            try:
+                log(f"[ERR] play_current: {e}")
+            except Exception:
+                pass
+
+
+
+
+    def _gather_current_media_info(self) -> str:
+        """Raccoglie le info disponibili sul file/episodio corrente e restituisce HTML pronto per QMessageBox."""
+        try:
+            item = self.playlist[self.index] if (self.playlist and 0 <= self.index < len(self.playlist)) else {}
+        except Exception:
+            item = {}
+        fpath = self._cur_path or item.get("path") or ""
+        from pathlib import Path
+        p = Path(fpath) if fpath else None
+
+        # --- Metadati base da playlist/catalogo ---
+        series   = item.get("series") or ""
+        season   = item.get("season")
+        episode  = item.get("episode")
+        pl_title = item.get("title") or ""
+
+        # --- File-system ---
+        size_str = "?"
+        mtime_str = "?"
+        if p and p.exists():
+            try:
+                st = p.stat()
+                size_mb = st.st_size / (1024*1024.0)
+                size_str = f"{size_mb:.2f} MB"
+                from datetime import datetime
+                mtime_str = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
+
+        # --- Durata in ms da VLC (se disponibile) ---
+        def fmt_ms(ms: int) -> str:
+            if not ms or ms <= 0: return "?"
+            s = int(round(ms/1000))
+            hh = s // 3600; mm = (s % 3600) // 60; ss = s % 60
+            return f"{hh:02d}:{mm:02d}:{ss:02d}" if hh > 0 else f"{mm:02d}:{ss:02d}"
+
+        length_ms = None
+        cur_ms    = None
+        try:
+            length_ms = int(self.mediaplayer.get_length() or 0)
+        except Exception:
+            pass
+        try:
+            cur_ms = int(self.mediaplayer.get_time() or 0)
+        except Exception:
+            pass
+
+        # --- Risoluzione video (prima traccia) ---
+        wh = None
+        try:
+            w, h = self.mediaplayer.video_get_size(0)
+            if w and h: wh = f"{w}×{h}"
+        except Exception:
+            pass
+
+        # --- Tracce correnti (ID → nome) ---
+        cur_a = None; cur_s = None
+        try:
+            a_id = self.mediaplayer.audio_get_track()
+            desc = self.mediaplayer.audio_get_track_description()
+            if desc:
+                for (tid, name) in desc:
+                    if tid == a_id:
+                        cur_a = name
+                        break
+        except Exception:
+            pass
+        try:
+            s_id = self.mediaplayer.video_get_spu()
+            desc = self.mediaplayer.video_get_spu_description()
+            if desc:
+                for (tid, name) in desc:
+                    if tid == s_id:
+                        cur_s = name
+                        break
+        except Exception:
+            pass
+
+        # --- Costruisci HTML semplice (QMessageBox supporta rich text) ---
+        lines = []
+        # Titolo principale
+        title_line = pl_title or (p.name if p else "(nessun file)")
+        lines.append(f"<b style='font-size:12pt'>{title_line}</b>")
+        # Serie/S-E
+        if series or (season is not None) or (episode is not None):
+            se = []
+            if season is not None: se.append(f"Stagione {season}")
+            if episode is not None: se.append(f"Episodio {episode}")
+            sub = " — ".join(filter(None, [series, " • ".join(se) if se else ""]))
+            if sub: lines.append(sub)
+
+        # Percorso e nome file originale
+        if p:
+            lines.append(f"<b>Percorso</b>: {p.as_posix()}")
+            lines.append(f"<b>Nome file</b>: {p.name}")
+
+        # Durata/posizione/risoluzione
+        lines.append(f"<b>Durata</b>: {fmt_ms(length_ms) if length_ms else '?'}"
+                     + (f"   <b>Posizione</b>: {fmt_ms(cur_ms)}" if cur_ms and cur_ms > 0 else ""))
+        if wh:
+            lines.append(f"<b>Risoluzione</b>: {wh}")
+
+        # Dimensione file e modifica
+        if size_str != "?":  lines.append(f"<b>Dimensione</b>: {size_str}")
+        if mtime_str != "?": lines.append(f"<b>Ultima modifica</b>: {mtime_str}")
+
+        # Tracce attive
+        if cur_a: lines.append(f"<b>Audio</b>: {cur_a}")
+        if cur_s: lines.append(f"<b>Sottotitoli</b>: {cur_s}")
+
+        # Metadati libVLC (es. TITLE) — opzionali
+        try:
+            media = self.mediaplayer.get_media()
+            if media:
+                import vlc as _vlc
+                meta_title = media.get_meta(_vlc.Meta.Title)
+                if meta_title and meta_title.strip():
+                    lines.append(f"<b>Meta titolo</b>: {meta_title.strip()}")
+        except Exception:
+            pass
+
+        html = "<br>".join(lines) if lines else "Nessuna informazione disponibile."
+        return html
+
+    def _show_media_info_dialog(self):
+        """Mostra la finestra 'Informazioni file…'."""
+        try:
+            html = self._gather_current_media_info()
+            if not html:
+                html = "Nessuna informazione disponibile."
+            # Usiamo QMessageBox rich text (semplice e sufficiente)
+            box = QMessageBox(self)
+            box.setWindowTitle("Informazioni file")
+            box.setTextFormat(Qt.RichText)
+            box.setText(html)
+            box.setStandardButtons(QMessageBox.Ok)
+            box.exec()
+        except Exception:
+            # fallback ultra-semplice
+            QMessageBox.information(self, "Informazioni file", "Nessuna informazione disponibile.")
+ 
+
+ 
+    def _auto_attach_external_subs(self, video_path: str):
+        stem = Path(video_path)
+        try:
+            for ext in (".srt", ".ass", ".ssa", ".vtt", ".sub", ".txt"):
+                cand = stem.with_suffix(ext)
+                if cand.exists():
+                    try:
+                        ok = self.mediaplayer.video_set_subtitle_file(str(cand)) == 0
+                    except Exception:
+                        ok = False
+                    if ok:
+                        try:
+                            self.statusBar().showMessage(f"Sottotitoli caricati: {cand.name}", 3000)
+                        except Exception:
+                            pass
+                        QTimer.singleShot(400, self._refresh_tracks_menu)
+                        try:
+                            # Reimposta la velocità scelta
+                            self.mediaplayer.set_rate(float(getattr(self, '_pending_rate', 1.0)))
+                        except Exception:
+                            pass
+                        return
+        except Exception:
+            pass
+    def _update_title_label(self):
+        if not self.playlist:
+            self.setWindowTitle("MasFlix Player")
+            self.statusBar().clearMessage()
+            return
+        it = self.playlist[self.index]
+        s = ""
+        if it.get("series"):
+            s += it["series"]
+            if it.get("season") is not None and it.get("episode") is not None:
+                s += f" — S{it['season']}E{it['episode']}"
+            s += " — "
+        s += it.get("title") or Path(it["path"]).name
+        self.setWindowTitle(f"MasFlix Player — {s}")
+        self.statusBar().showMessage(s, 5000)
+
+    def toggle_play(self):
+        if self.mediaplayer.is_playing():
+            self.mediaplayer.pause()
+            self.btn_play.setIcon(self.icon_play)
+            self._inhibit_sleep(False)  # in pausa => lascia che Windows gestisca lo schermo
+        else:
+            self.mediaplayer.play()
+            self.btn_play.setIcon(self.icon_pause)
+            self._inhibit_sleep(True)   # in riproduzione => tieni sveglio monitor e sistema
+
+    def stop(self):
+        try:
+            self._manual_stop = True
+            if getattr(self, "mediaplayer", None):
+                length = self.mediaplayer.get_length()
+                cur = self.mediaplayer.get_time()
+                if length > 0 and cur > 0:
+                    ratio = cur / length
+                    if ratio >= 0.85:
+                        # salva resume? → no, lo azzeriamo
+                        try:
+                            self._clear_resume_for(self.playlist[self.index])
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            self._set_resume_for(self.playlist[self.index], cur)
+                        except Exception:
+                            pass
+                # nuovo: salva ultimo visto se oltre 85%
+                try:
+                    self._maybe_mark_last_watched(trigger="stop")
+                except Exception:
+                    pass
+
+                self.mediaplayer.stop()
+            self.btn_play.setIcon(self.icon_play)
+        except Exception:
+            pass
+
+
+
+    def jump_ms(self, delta_ms: int):
+        cur = self.mediaplayer.get_time()
+        if cur < 0: return
+        self.mediaplayer.set_time(max(0, cur + delta_ms))
+
+    def next_track(self):
+        try:
+            # nuovo: segna ultimo visto se oltre 85%
+            try:
+                self._maybe_mark_last_watched(trigger="next")
+            except Exception:
+                pass
+
+            if not self.playlist:
+                return
+            if self.index + 1 < len(self.playlist):
+                self.index += 1
+                self.play_current()
+            else:
+                self.stop()
+        except Exception:
+            pass
+
+
+    def prev_track(self):
+        if not self.playlist: return
+        if self.index > 0:
+            self.index -= 1; self.play_current()
+        try:
+            self._refresh_queue_list()
+        except Exception:
+            pass
+
+    def _on_end_reached(self, event):
+        # Evento da thread libVLC: rimbalza sul main-thread Qt
+        QTimer.singleShot(0, self._handle_end_on_main)
+
+    def _on_playing(self, event):
+        self._inhibit_sleep(True)
+        self._ending = False
+        self._ended_fired = False
+        QTimer.singleShot(100, self._place_overlay)
+        QTimer.singleShot(200, self._raise_overlay)
+        QTimer.singleShot(400, self._refresh_tracks_menu)
+        # Reimposta la velocità scelta
+        try:
+            self.mediaplayer.set_rate(float(getattr(self, '_pending_rate', 1.0)))
+            QTimer.singleShot(60, self._apply_aspect_current)
+
+        except Exception:
+            pass
+        
+    def _handle_end_on_main(self):
+        # STOP manuale? Non trattarlo come "fine episodio"
+        if getattr(self, "_manual_stop", False):
+            self._manual_stop = False
+            try:
+                self.timer.stop()
+            except Exception:
+                pass
+            self._inhibit_sleep(False)
+            # niente record/next: lo ha già gestito stop()
+            return
+
+        if self._ending:
+            return  # già in corso
+        self._ending = True
+        
+        try:
+            try: self.timer.stop()
+            except Exception: pass
+
+            # prudenziale: stacca listener sul media corrente
+            try:
+                media = self.mediaplayer.get_media()
+                if media is not None:
+                    em = media.event_manager()
+                    try:
+                        em.event_detach(vlc.EventType.MediaParsedChanged, self._on_media_parsed)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            # Segna l’episodio appena terminato come “ultimo visto”
+            try:
+                if self.playlist and 0 <= self.index < len(self.playlist):
+                    self._record_last_watched(self.playlist[self.index])
+            except Exception:
+                pass
+                
+            # Fine naturale: elimina la posizione salvata per questo file
+            try:
+                if self.playlist and 0 <= self.index < len(self.playlist):
+                    cur_path = str(Path(self.playlist[self.index]["path"]).resolve())
+                    self._clear_resume_for(cur_path)
+            except Exception:
+                pass
+
+
+            if self.playlist and self._autonext and (self.index < len(self.playlist) - 1):
+                self.index += 1
+                # Ricrea completamente il player PRIMA di caricare il prossimo
+                self._recreate_player()
+                # piccolo delay per lasciare “stabilizzare” libVLC
+                QTimer.singleShot(60, self.play_current)
+            else:
+                self.statusBar().showMessage("Fine playlist", 3000)
+                self._inhibit_sleep(False)
+        except Exception as e:
+            log(f"[WARN] _handle_end_on_main: {e}")
+       
+    def _autonext_next(self):
+        try:
+            if not self.playlist:
+                return
+            if self._autonext and (self.index < len(self.playlist) - 1):
+                self.index += 1
+                # piccola pausa/stop per evitare stati "stuck" di libVLC su alcuni file
+                try:
+                    self.mediaplayer.stop()
+                except Exception:
+                    pass
+                QTimer.singleShot(50, self.play_current)
+            else:
+                self.statusBar().showMessage("Fine playlist", 3000)
+        except Exception as e:
+            log(f"[WARN] autonext_next: {e}")
+            
+            
+    def changeEvent(self, e):
+        # Quando la finestra guadagna/perde attivazione, riallinea l’overlay
+        if e.type() == QEvent.ActivationChange:
+            self._sync_overlay_visibility()
+            if not self.isActiveWindow():
+                try: self._idle_hide_timer.stop()
+                except Exception: pass
+                try:
+                    self.video_frame.unsetCursor()
+                    self.unsetCursor()
+                except Exception:
+                    pass
+        super().changeEvent(e)
+
+        def hideEvent(self, e):
+            try:
+                if hasattr(self, "_ov_keepalive"): self._ov_keepalive.stop()
+                if hasattr(self, "_ov") and self._ov: self._ov.hide()
+            except Exception:
+                pass
+            super().hideEvent(e)
+
+        def showEvent(self, e):
+            try:
+                self._embed_video()
+            except Exception:
+                pass
+            super().showEvent(e)
+
+        def resizeEvent(self, e):
+            try:
+                self._embed_video()
+            except Exception:
+                pass
+            super().resizeEvent(e)
+
+
+
+
+
+    # -------- Tracce in menu --------
+    
+        # -------- Tracce: aggancio eventi/parsing + fallback polling --------
+    def _on_media_parsed(self, ev):
+        # Chiamato quando libVLC ha finito di parsare il media
+        QTimer.singleShot(0, self._refresh_tracks_menu)
+
+    def _have_any_tracks(self) -> bool:
+        """True se libVLC riporta almeno 1 traccia audio o sottotitolo."""
+        try:
+            has_audio = False
+            desc = self.mediaplayer.audio_get_track_description()
+            if desc:
+                for _ in desc:
+                    has_audio = True
+                    break
+            has_subs = False
+            subs = self.mediaplayer.video_get_spu_description()
+            if subs:
+                for _ in subs:
+                    has_subs = True
+                    break
+            return has_audio or has_subs
+        except Exception:
+            return False
+
+    def _probe_tracks_once(self):
+        # Polling di backup: aggiorna menu e smette appena trova qualcosa
+        self._refresh_tracks_menu()
+        self._tracks_probe_tries += 1
+        if self._have_any_tracks() or self._tracks_probe_tries >= 25:  # ~25 * 300ms ≈ 7.5s
+            self._tracks_probe.stop()
+
+    def _kick_tracks_refresh(self):
+        """Aggancia MediaParsedChanged e avvia un polling di backup."""
+        try:
+            media = self.mediaplayer.get_media()
+            if media is not None:
+                em = media.event_manager()
+                em.event_attach(vlc.EventType.MediaParsedChanged, self._on_media_parsed)
+                # parsing asincrono (non blocca la UI). Se non disponibile, ignora.
+                try:
+                    media.parse_async()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # fallback polling: ogni 300ms prova a popolare il menu finché compaiono le tracce
+        if not hasattr(self, "_tracks_probe"):
+            self._tracks_probe = QTimer(self)
+            self._tracks_probe.setInterval(300)
+            self._tracks_probe.timeout.connect(self._probe_tracks_once)
+        self._tracks_probe_tries = 0
+        self._tracks_probe.start()
+
+
+    # -------- Scaletta (queue) --------
+    def _build_queue_ui(self) -> QWidget:
+        panel = QWidget(self)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        # Bottoni
+        row = QHBoxLayout()
+        btn_open = QPushButton("Apri…")
+        btn_add  = QPushButton("Aggiungi…")
+        btn_rem  = QPushButton("Rimuovi")
+        btn_clr  = QPushButton("Svuota")
+        row.addWidget(btn_open); row.addWidget(btn_add); row.addWidget(btn_rem); row.addWidget(btn_clr)
+        lay.addLayout(row)
+
+        # Lista
+        self.queue_list = QListWidget()
+        self.queue_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.queue_list.itemDoubleClicked.connect(self._queue_double_clicked)
+        lay.addWidget(self.queue_list, 1)
+
+        btn_open.clicked.connect(self._queue_open_files)
+        btn_add.clicked.connect(self._queue_add_files)
+        btn_rem.clicked.connect(self._queue_remove_selected)
+        btn_clr.clicked.connect(self._queue_clear)
+
+        panel.setFixedWidth(320)
+        return panel
+
+    def _toggle_queue(self, show: bool):
+        try:
+            if hasattr(self, "queue_panel") and self.queue_panel:
+                self.queue_panel.setVisible(bool(show))
+        except Exception:
+            pass
+
+    def _refresh_queue_list(self):
+        try:
+            self.queue_list.clear()
+            for i, it in enumerate(self.playlist or []):
+                series = it.get("series") or ""
+                title = it.get("title") or Path(it.get("path","")).name
+                label = f"{series + ' — ' if series else ''}{title}"
+                self.queue_list.addItem(label)
+            # evidenzia l'attuale
+            if self.playlist and 0 <= self.index < len(self.playlist):
+                try:
+                    self.queue_list.setCurrentRow(self.index)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _queue_open_files(self):
+        fns, _ = QFileDialog.getOpenFileNames(self, "Apri video (sostituisci scaletta)",
+                                              filter="Video (*.mp4 *.mkv *.avi *.mov *.wmv *.flv *.m4v);;Tutti (*.*)")
+        if not fns: return
+        self.playlist = [{"series":"", "season":None, "episode":None, "title":Path(fn).name, "path":fn} for fn in fns]
+        self.index = 0
+        self._refresh_queue_list()
+        self.act_queue.setChecked(True)
+        self.play_current()
+
+    def _queue_add_files(self):
+        fns, _ = QFileDialog.getOpenFileNames(self, "Aggiungi alla scaletta",
+                                              filter="Video (*.mp4 *.mkv *.avi *.mov *.wmv *.flv *.m4v);;Tutti (*.*)")
+        if not fns: return
+        if not self.playlist:
+            self.playlist = []
+        for fn in fns:
+            self.playlist.append({"series":"", "season":None, "episode":None, "title":Path(fn).name, "path":fn})
+        if len(self.playlist) == len(fns):
+            self.index = 0  # prima volta
+            self.play_current()
+        self._refresh_queue_list()
+        self.act_queue.setChecked(True)
+
+    def _queue_remove_selected(self):
+        if not getattr(self, "queue_list", None): return
+        rows = sorted({i.row() for i in self.queue_list.selectedIndexes()}, reverse=True)
+        if not rows: return
+        for r in rows:
+            if 0 <= r < len(self.playlist):
+                del self.playlist[r]
+                if r < self.index:
+                    self.index -= 1
+                elif r == self.index:
+                    # se rimuovo l'attuale, prova a riprodurre quello in nuova posizione
+                    self.index = max(0, min(self.index, len(self.playlist)-1))
+        self._refresh_queue_list()
+
+    def _queue_clear(self):
+        self.playlist = []
+        self.index = 0
+        try:
+            self.stop()
+        except Exception:
+            pass
+        self._refresh_queue_list()
+
+    def _queue_double_clicked(self, item):
+        row = self.queue_list.row(item)
+        if 0 <= row < len(self.playlist):
+            self.index = row
+            self.play_current()
+
+
+    def _refresh_tracks_menu(self):
+        self.menu_audio.clear()
+        grp_aud = QActionGroup(self.menu_audio); grp_aud.setExclusive(True)
+        try:
+            desc = self.mediaplayer.audio_get_track_description()
+            items = []
+            if desc:
+                for d in desc:
+                    try: tid = int(d[0]); tname = str(d[1].decode() if hasattr(d[1], "decode") else d[1])
+                    except Exception:
+                        tid = int(getattr(d, "id", -1)); tname = str(getattr(d, "name", ""))
+                    items.append((tid, tname))
+            cur = self.mediaplayer.audio_get_track()
+            if not items: self.menu_audio.addAction("(Nessuna traccia)").setEnabled(False)
+            for tid, name in items:
+                act = QAction(f"{name} [{tid}]", self, checkable=True)
+                act.setChecked(tid == cur)
+                act.triggered.connect(lambda _=False, x=tid: self.mediaplayer.audio_set_track(int(x)))
+                grp_aud.addAction(act); self.menu_audio.addAction(act)
+        except Exception:
+            self.menu_audio.addAction("(Errore tracce audio)").setEnabled(False)
+
+        self.menu_subs.clear()
+        grp_sub = QActionGroup(self.menu_subs); grp_sub.setExclusive(True)
+        try:
+            subs = self.mediaplayer.video_get_spu_description()
+            items = []
+            if subs:
+                for s in subs:
+                    try: sid = int(s[0]); sname = str(s[1].decode() if hasattr(s[1], "decode") else s[1])
+                    except Exception:
+                        sid = int(getattr(s, "id", -1)); sname = str(getattr(s, "name", ""))
+                    items.append((sid, sname))
+            if not any(sid == -1 for sid,_ in items): items.insert(0, (-1, "Off"))
+            if not any(sid == 0 for sid,_ in items):  items.insert(1, (0, "Auto"))
+            cur = self.mediaplayer.video_get_spu()
+            if not items: self.menu_subs.addAction("(Nessuna traccia)").setEnabled(False)
+            for sid, name in items:
+                act = QAction(f"{name} [{sid}]", self, checkable=True)
+                act.setChecked(sid == cur)
+                act.triggered.connect(lambda _=False, x=sid: self.mediaplayer.video_set_spu(int(x)))
+                grp_sub.addAction(act); self.menu_subs.addAction(act)
+        except Exception:
+            self.menu_subs.addAction("(Errore sottotitoli)").setEnabled(False)
+
+    # -------- Time/volume UI --------
+    def update_ui(self):
+        try:
+            if not getattr(self, "mediaplayer", None):
+                return
+
+            t = self.mediaplayer.get_time()
+            d = self.mediaplayer.get_length()
+
+            if t is not None and t >= 0 and d and d > 0:
+                cur = t // 1000
+                tot = d // 1000
+                self.lbl_time.setText(f"{cur//60:02}:{cur%60:02} / {tot//60:02}:{tot%60:02}")
+                if not self._is_dragging_slider:
+                    self.slider.setMaximum(int(d))
+                    self.slider.setValue(int(t))
+
+            # fine episodio (tolleranza 1500ms)
+            if d and d > 0 and t >= d - 1500 and not self._ended_fired:
+                self._ended_fired = True
+                self._ending = True
+                self._on_end_reached(None)
+
+            # salva “ultimo visto” se superi l’85%
+            try:
+                self._maybe_mark_last_watched(trigger="tick")
+            except Exception:
+                pass
+
+        except Exception:
+            pass
+
+
+    def _fmt_ms(self, ms):
+        if ms is None or ms < 0:
+                return "00:00"
+        s = ms // 1000
+        h = s // 3600
+        m = (s % 3600) // 60
+        s = s % 60
+        return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+    def _slider_pressed(self):
+        self._is_dragging_slider = True
+        # Anteprima immediata
+        self._slider_seek_to(self.slider.value(), live=False)
+        # Avvio scrubbing live coerente con la posizione attuale
+        if self._scrub_live and getattr(self, "mediaplayer", None):
+            length = self.mediaplayer.get_length()
+            if length and length > 0:
+                t = int((self.slider.value() / 1000.0) * length)
+                self._schedule_live_seek(t)
+    def _slider_moved(self, value):
+        if self._is_dragging_slider:
+            # Anteprima + tooltip
+            self._slider_seek_to(value, live=False)
+            # Scrubbing live (throttled)
+            if self._scrub_live and getattr(self, "mediaplayer", None):
+                length = self.mediaplayer.get_length()
+                if length and length > 0:
+                    t = int((value / 1000.0) * length)
+                    self._schedule_live_seek(t)
+
+    def _slider_released(self):
+        self._is_dragging_slider = False
+        self._hide_seek_hint()
+        # Seek finale preciso
+        self._slider_seek_to(self.slider.value(), live=True)
+        # Pulisci coda scrubbing
+        try:
+            self._scrub_timer.stop()
+        except Exception:
+            pass
+        self._pending_seek_ms = None
+        self._drag_preview_ms = None
+    def _slider_seek_to(self, value, live=True):
+        if not getattr(self, "mediaplayer", None):
+            return
+        length = self.mediaplayer.get_length()
+        if length and length > 0:
+            t = int((value / 1000.0) * length)
+            if not live:
+                # aggiorna anteprima + tooltip + label centrale
+                self._drag_preview_ms = t
+                self._show_seek_hint(t)
+                self.lbl_elapsed.setText(self._fmt_ms(t))
+                self.lbl_total.setText(self._fmt_ms(length))
+            else:
+                self.mediaplayer.set_time(t)
+
+    def _schedule_live_seek(self, ms: int):
+        """Accoda un seek live durante il drag (con throttling)."""
+        if not self._scrub_live or not getattr(self, "mediaplayer", None):
+            return
+        self._pending_seek_ms = max(0, int(ms))
+        self._scrub_timer.start()
+
+    def _do_live_seek(self):
+        """Esegue il seek accodato, aggiornando il frame anche da pausa."""
+        if self._pending_seek_ms is None or not getattr(self, "mediaplayer", None):
+            return
+        try:
+            self.mediaplayer.set_time(self._pending_seek_ms)
+
+            # Se in pausa, “nudge” per forzare repaint
+            if not self.mediaplayer.is_playing():
+                try:
+                    muted_was = bool(self.mediaplayer.audio_get_mute())
+                except Exception:
+                    muted_was = True
+                try:
+                    self.mediaplayer.audio_set_mute(True)
+                except Exception:
+                    pass
+
+                try:
+                    self._pause_nudge_timer.timeout.disconnect()
+                except Exception:
+                    pass
+
+                try:
+                    self.mediaplayer.set_pause(0)
+                except Exception:
+                    pass
+
+                def _back_to_pause():
+                    try:
+                        self.mediaplayer.set_pause(1)
+                    except Exception:
+                        pass
+                    try:
+                        self.mediaplayer.audio_set_mute(muted_was)
+                    except Exception:
+                        pass
+
+                self._pause_nudge_timer.timeout.connect(_back_to_pause)
+                self._pause_nudge_timer.start()
+        except Exception:
+            pass
+ 
+           
+    def _show_seek_hint(self, ms: int):
+        """Mostra/aggiorna la bolla tempo sopra al pallino della slider."""
+        if not hasattr(self, "_seek_hint") or self._seek_hint is None:
+            return
+        try:
+            txt = self._fmt_ms(ms)
+            self._seek_hint.setText(txt)
+            self._seek_hint.adjustSize()
+
+            # posizione handle della QSlider
+            opt = QStyleOptionSlider()
+            self.slider.initStyleOption(opt)
+            handle_rect = self.slider.style().subControlRect(
+                QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self.slider
+            )
+            handle_center = self.slider.mapTo(self, handle_rect.center())
+
+            # centra la bolla sopra al pallino
+            x = handle_center.x() - self._seek_hint.width() // 2
+            y = self.slider.mapTo(self, QPoint(0, 0)).y() - self._seek_hint.height() - 6
+
+            # clamp ai bordi finestra
+            x = max(4, min(self.width() - self._seek_hint.width() - 4, x))
+            y = max(2, y)
+
+            self._seek_hint.move(x, y)
+            self._seek_hint.show()
+        except Exception:
+            pass
+
+    def _hide_seek_hint(self):
+        if hasattr(self, "_seek_hint") and self._seek_hint is not None:
+            self._seek_hint.hide()
+
+
+    def _hide_seek_hint(self):
+        if hasattr(self, "_seek_hint") and self._seek_hint is not None:
+            self._seek_hint.hide()
+    def _show_rate_hint(self, txt: str):
+        try:
+            if not hasattr(self, "_rate_hint") or self._rate_hint is None:
+                return
+            self._rate_hint.setText(txt)
+            self._rate_hint.adjustSize()
+            parent = self._rate_hint_parent if hasattr(self, "_rate_hint_parent") else self
+            # centra nel parent (overlay se presente)
+            pr = parent.rect()
+            margin_right = 16
+            margin_top = 24
+            x = pr.width() - self._rate_hint.width() - margin_right
+            y = margin_top
+            self._rate_hint.move(max(4, x), max(4, y))
+
+            self._rate_hint.show()
+            self._rate_hint.raise_()
+            self._rate_hint_timer.start()
+        except Exception:
+            pass
+            
+    def _show_volume_hud(self, vol: int):
+        try:
+            if not hasattr(self, "_vol_hud") or self._vol_hud is None:
+                return
+            # allinea in alto-destra, poco sotto l’OSD velocità
+            parent = self._ov if hasattr(self, "_ov") and self._ov else self
+            pr = parent.rect()
+            margin_right = 16
+            margin_top = 24 + 36   # 24px dal bordo + ~spazio per l’OSD velocità
+            x = pr.width() - self._vol_hud.width() - margin_right
+            y = margin_top
+            self._vol_hud.setRangeMax(self.volume.maximum())
+            self._vol_hud.setValue(int(vol))
+            self._vol_hud.move(max(4, x), max(4, y))
+            self._vol_hud.show()
+            self._vol_hud.raise_()
+            self._vol_timer.start()
+        except Exception:
+            pass
+
+    def _hide_rate_hint(self):
+        try:
+            if hasattr(self, "_rate_hint") and self._rate_hint:
+                self._rate_hint.hide()
+        except Exception:
+            pass
+
+    def _set_volume(self, v):
+        v = int(v)
+        try:
+            self.mediaplayer.audio_set_volume(v)
+        except Exception:
+            pass
+
+        # Aggiorna l’indicatore inline (e, se in giro c'è ancora lbl_vol, non esplodere)
+        try:
+            if hasattr(self, "vol_bar"): 
+                self.vol_bar.set_value(v)
+            if hasattr(self, "lbl_vol"):
+                self.lbl_vol.setText(f"{v}%")
+        except Exception:
+            pass
+
+        # Se muovi il volume, togli il mute
+        try:
+            if hasattr(self, "btn_mute") and self.btn_mute.isChecked():
+                self.btn_mute.blockSignals(True)
+                self.btn_mute.setChecked(False)
+                self.btn_mute.blockSignals(False)
+                try: self.mediaplayer.audio_set_mute(False)
+                except Exception: pass
+            if hasattr(self, "btn_mute"):
+                self.btn_mute.setIcon(self.style().standardIcon(QStyle.SP_MediaVolume))
+        except Exception:
+            pass
+
+        # NIENTE HUD overlay qui (era quello "fuori campo"): rimuovi eventuali self._show_volume_hud(...)
+
+    def _toggle_mute(self, on: bool):
+        try:
+            self.mediaplayer.audio_set_mute(bool(on))
+        except Exception:
+            pass
+        # Icona
+        try:
+            ic = self.style().standardIcon(QStyle.SP_MediaVolumeMuted if on else QStyle.SP_MediaVolume)
+            self.btn_mute.setIcon(ic)
+        except Exception:
+            pass
+        # Indicatore inline: 0% se muto, altrimenti il valore corrente
+        try:
+            if hasattr(self, "vol_bar"):
+                self.vol_bar.set_value(0 if on else int(self.volume.value()))
+        except Exception:
+            pass
+
+    def change_volume(self, delta):
+        v = max(0, min(self.volume.maximum(), int(self.volume.value()) + int(delta)))
+
+        self.volume.setValue(v)
+
+    # -------- File/Sub loader --------
+    def load_external_subs(self):
+        fn, _ = QFileDialog.getOpenFileName(self, "Scegli sottotitoli",
+                                            filter="Sottotitoli (*.srt *.ass *.ssa *.vtt *.sub *.txt);;Tutti (*.*)")
+        if not fn: return
+        ok = False
+        try: ok = self.mediaplayer.video_set_subtitle_file(fn) == 0
+        except Exception: ok = False
+        if not ok and self.playlist:
+            item = self.playlist[self.index]
+            media = self.instance.media_new(item["path"])
+            try: media.add_option(f":sub-file={fn}")
+            except Exception: pass
+            self.mediaplayer.set_media(media); self.mediaplayer.play()
+        QTimer.singleShot(500, self._refresh_tracks_menu)
+
+    def open_file_dialog(self):
+        fn, _ = QFileDialog.getOpenFileName(self, "Apri video",
+                                            filter="Video (*.mp4 *.mkv *.avi *.mov *.wmv *.flv *.m4v);;Tutti (*.*)")
+        if not fn: return
+        self.playlist = [{"series":"", "season":None, "episode":None, "title":Path(fn).name, "path":fn}]
+        self.index = 0; self.play_current()   
+
+    def keyPressEvent(self, e):
+        self._fs_show_controls_temp()
+        key = e.key()
+        if   key == Qt.Key_Space: self.toggle_play()
+        elif key == Qt.Key_F:     self.toggle_fullscreen()
+        elif key == Qt.Key_F11:   self.toggle_fullscreen()
+        elif key == Qt.Key_Escape:
+            if getattr(self, "_fs", False):
+                self._exit_fullscreen()
+            else:
+                super().keyPressEvent(e)
+                return
+        elif (key == Qt.Key_Return or key == Qt.Key_Enter) and (e.modifiers() & Qt.AltModifier):
+            self.toggle_fullscreen()  
+        elif key == Qt.Key_Right: self.jump_ms(10000)
+        elif key == Qt.Key_Left:  self.jump_ms(-10000)
+        elif key == Qt.Key_N:     self.next_track()
+        elif key == Qt.Key_P:     self.prev_track()
+        elif key == Qt.Key_M:
+            try: self.mediaplayer.audio_toggle_mute()
+            except Exception: pass
+        elif key == Qt.Key_Up:    self.change_volume(+5)
+        elif key == Qt.Key_Down:  self.change_volume(-5)
+        else:
+            super().keyPressEvent(e)
+
+
+    def eventFilter(self, obj, event):
+        # Mostra temporaneamente i controlli quando si muove/clicka sopra l'area video
+        from PySide6.QtCore import QEvent
+        try:
+            if obj in (self, self.centralWidget(), self.video_frame) and event.type() in (QEvent.MouseMove, QEvent.HoverMove, QEvent.MouseButtonPress):
+                if self._fs:
+                    self._fs_show_controls_temp()
+                else:
+                    self._wnd_show_cursor_temp(1800)
+        except Exception:
+            pass
+
+        # Rotellina volume sull'area video
+        try:
+            if obj is self.video_frame and event.type() == QEvent.Wheel:
+                dy = event.angleDelta().y()
+                self.change_volume(+2 if dy > 0 else -2)
+                return True
+        except Exception:
+            pass
+
+        # Drag & Drop sul video_frame
+        try:
+            if obj is self.video_frame and event.type() == QEvent.DragEnter:
+                md = event.mimeData()
+                if md and md.hasUrls():
+                    for u in md.urls():
+                        if u.isLocalFile() and Path(u.toLocalFile()).suffix.lower() in self._ext_video:
+                            event.acceptProposedAction()
+                            return True
+                return False
+            if obj is self.video_frame and event.type() == QEvent.Drop:
+                md = event.mimeData()
+                paths = []
+                if md and md.hasUrls():
+                    for u in md.urls():
+                        if u.isLocalFile():
+                            paths.append(u.toLocalFile())
+                if paths:
+                    self._handle_dropped_files(paths)
+                    event.acceptProposedAction()
+                    return True
+                return False
+        except Exception:
+            pass
+
+        return super().eventFilter(obj, event)
+        
+# ---------------- Argparse & bootstrap ----------------
+def parse_args():
+    ap = argparse.ArgumentParser(description="MasFlix Player (VLC)")
+    ap.add_argument("--file", help="Riproduci un singolo file video")
+    ap.add_argument("--catalog", help="Percorso catalogo_serie.json/anime")
+    ap.add_argument("--series", help="Nome serie (match esatto, case-insensitive)")
+    ap.add_argument("--series-id", help="ID univoco serie (es. TMDb)")
+    ap.add_argument("--season", type=int, help="Numero stagione iniziale")
+    ap.add_argument("--episode", type=int, help="Numero episodio iniziale")
+    ap.add_argument("--by-file", help="Cerca questo file nel catalogo e costruisci la playlist della serie")
+    ap.add_argument("--vlc-dir", help="Cartella VLC (es. C:\\Program Files\\VideoLAN\\VLC)")
+    return ap.parse_args()
+
+
+def build_initial_playlist_from_args(args):
+    if args.file:
+        f = Path(args.file)
+        if not f.exists():
+            raise FileNotFoundError(f"File non trovato: {args.file}")
+        return ([{"series":"", "season":None, "episode":None, "title":f.name, "path":str(f)}], 0)
+    if args.catalog:
+        if args.by_file:
+            return build_playlist_from_file_in_catalog(args.catalog, args.by_file)
+        if args.series:
+            return load_series_playlist(args.catalog, args.series, args.season, args.episode, series_id=args.series_id)
+    return ([], 0)
+
+
+if __name__ == "__main__":
+    try:
+        args = parse_args()
+        log(f"args: {args}")
+        prepare_vlc_path(args.vlc_dir)
+        vlc = import_vlc_or_die()
+        plist, start_idx = build_initial_playlist_from_args(args)
+    except Exception as e:
+        fatal("Errore in fase di avvio:\n\n" + ''.join(traceback.format_exception_only(type(e), e)))
+
+    try:
+        app = QApplication(sys.argv)
+        ico = APP_DIR / "MF_Player.ico"
+        if ico.exists():
+            app.setWindowIcon(QIcon(str(ico)))
+
+        w = MasFlixPlayer(playlist=plist, start_index=start_idx)
+        w.show()
+        QTimer.singleShot(0, lambda: (w.raise_(), w.activateWindow()))
+        rc = app.exec()
+
+        log(f"Chiusura app rc={rc}")
+        sys.exit(rc)
+    except Exception as e:
+        fatal("Eccezione non gestita:\n\n" + traceback.format_exc())

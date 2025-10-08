@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtualenv / env
+env/
+venv/
+Python313/
+
+# Build / dist / spec / exe
+build/
+dist/
+*.spec
+*.exe
+*.rar
+
+# IDE
+.vscode/
+*.log
+*.tmp
+
+# Database / config / caches
+*.db
+*.sqlite
+*.json
+open_history.json
+resume_history.json
+watch_history.json
+mf_player_debug.log
+
+# Posters / media (non committare grandi binari)
+poster_films/
+poster_series/
+_internal/
+__build_series__/
+
+# Other
+*.bak
+*.bak.py
+*.old

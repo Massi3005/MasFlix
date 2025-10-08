@@ -1,0 +1,1751 @@
+# masflix_qt.py
+# Requisiti: pip install PySide6
+# Novità:
+# - Titoli (locandine/stagioni/episodi) in grassetto
+# - Clic su locandina STAGIONE -> apre subito episodi
+# - Clic su card EPISODIO -> apre direttamente dettagli episodio
+# - Dettagli episodio: Play + Precedente/Successivo con passaggio tra stagioni
+# - Fix pulizia pannello destro (rimozione layout e widget ricorsiva)
+
+import os, sys, json, webbrowser
+import subprocess
+from PySide6.QtCore import Qt, QSize, QUrl
+from PySide6.QtGui import QIcon, QPixmap, QFont, QPainter, QColor, QPainterPath, QPen, QTextOption
+
+
+
+import re
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
+    QListWidget, QListWidgetItem, QLabel, QPushButton, QComboBox, QLineEdit,
+    QMessageBox, QToolBar, QStatusBar, QScrollArea, QFrame, QGridLayout, 
+    QSizePolicy, QStatusBar, QScrollArea, QFrame, QGridLayout, QSizePolicy, 
+    QAbstractItemView, QTextEdit, QDialog, QDialogButtonBox, QDialog, 
+    QDialogButtonBox, QRadioButton, QCheckBox
+
+)
+
+import unicodedata
+
+# --- FRANCHISE: lettura file ---
+def load_franchise_folders(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return {str(k): ("" if v is None else str(v)) for k, v in data.items()}
+    except FileNotFoundError:
+        print(f"[INFO] {os.path.basename(path)} non trovato (nessun raggruppamento).")
+    except Exception as e:
+        print(f"[WARN] Errore lettura {os.path.basename(path)}: {e}")
+    return {}
+
+# normalizza stringa per le chiavi di sort (come nel vecchio)
+def _norm(s: str) -> str:
+    s = str(s or "")
+    s = unicodedata.normalize("NFKD", s)
+    s = s.encode("ascii", "ignore").decode("ascii")
+    s = s.lower()
+    s = re.sub(r"[_\W]+", " ", s)
+    return " ".join(s.split())
+
+# anno film
+def film_year(item) -> int:
+    for k in ("anno", "year"):
+        v = item.get(k)
+        if v is None:
+            continue
+        try:
+            y = int(str(v)[:4])
+            if 1800 <= y <= 2100:
+                return y
+        except Exception:
+            pass
+    return 9999
+
+# primo file episodio per una serie (serve per risalire al gruppo/anno)
+def _series_first_episode_path(item: dict) -> str:
+    for st in item.get("stagioni", []):
+        for ep in st.get("episodi", []):
+            p = ep.get("file")
+            if p:
+                return p
+    return ""
+
+# anno serie (come nel vecchio: prova vari campi, poi nome file)
+def series_year(item) -> int:
+    for k in ("anno", "year", "first_air_date", "release_date", "data", "data_inizio"):
+        v = item.get(k)
+        if not v:
+            continue
+        s = str(v)
+        try:
+            y = int(s[:4])
+            if 1800 <= y <= 2100:
+                return y
+        except Exception:
+            pass
+        m = re.search(r"(?<!\d)(19|20)\d{2}(?!\d)", s)
+        if m:
+            try:
+                y = int(m.group(0))
+                if 1800 <= y <= 2100:
+                    return y
+            except Exception:
+                pass
+    base = os.path.basename(_series_first_episode_path(item) or "")
+    m = re.search(r"(?<!\d)(19|20)\d{2}(?!\d)", base)
+    if m:
+        try:
+            y = int(m.group(0))
+            if 1800 <= y <= 2100:
+                return y
+        except Exception:
+            pass
+    return 9999
+
+# --- mappa cartelle -> nome gruppo (come nel vecchio) ---
+def film_group_for_item(item, groups: dict) -> str | None:
+    path_raw = item.get("file") or ""
+    try:
+        parent_parts = [_norm(p) for p in os.path.normpath(os.path.dirname(path_raw)).split(os.sep) if p]
+    except Exception:
+        parent_parts = []
+    for folder_name, display in (groups or {}).items():
+        if _norm(folder_name) in parent_parts:
+            return display or folder_name
+    return None
+
+def series_group_for_item(item, groups: dict) -> str | None:
+    path_raw = item.get("file") or ""
+    if not path_raw:
+        path_raw = _series_first_episode_path(item)
+    try:
+        parent_parts = [_norm(p) for p in os.path.normpath(os.path.dirname(path_raw)).split(os.sep) if p]
+    except Exception:
+        parent_parts = []
+    for folder_name, display in (groups or {}).items():
+        if _norm(folder_name) in parent_parts:
+            return display or folder_name
+    return None
+
+# --- chiavi di ordinamento come nel vecchio MasFlix ---
+def film_sort_key(item, film_groups: dict):
+    titolo_key = _norm(item.get("titolo", ""))
+    grp = film_group_for_item(item, film_groups)
+    if grp:
+        return (_norm(grp), 0, film_year(item), titolo_key)
+    else:
+        return (titolo_key, 1, titolo_key)
+
+def series_sort_key(item, series_groups: dict):
+    titolo_key = _norm(item.get("titolo", ""))
+    grp = series_group_for_item(item, series_groups)
+    if grp:
+        y = series_year(item)
+        return (_norm(grp), 0, (1 if y == 9999 else 0), y, titolo_key)
+    else:
+        return (titolo_key, 1, titolo_key)
+        
+        
+def is_anime_item(item: dict) -> bool:
+    """True se l'item è Anime (per campi, generi, TMDb o percorso cartelle)."""
+    needles = ("anime", "animazione", "animation", "cartoon", "cartoni")
+
+    # 1) campi testuali tipici
+    for k in ("tipo", "categoria", "formato"):
+        v = str(item.get(k, "")).lower()
+        if any(n in v for n in needles):
+            return True
+
+    # 2) generi (lista di stringhe)
+    for g in item.get("generi", []):
+        if any(n in str(g).lower() for n in needles):
+            return True
+
+    # 3) TMDb genres (lista di dict)
+    for g in item.get("tmdb_genres", []):
+        if isinstance(g, dict):
+            if g.get("id") == 16:  # Animation
+                return True
+            name = str(g.get("name", "")).lower()
+            if any(n in name for n in needles):
+                return True
+
+    # 4) PERCORSO CARTELLE (nuovo): es. ...\Serie\Anime\Titolo\...
+    path = item.get("file") or _series_first_episode_path(item) or ""
+    if path:
+        try:
+            parts = [ _norm(p) for p in os.path.normpath(os.path.dirname(path)).split(os.sep) if p ]
+            if any(any(n in part for n in ("anime", "animazione", "animation", "cartoni", "cartoon"))
+                   for part in parts):
+                return True
+        except Exception:
+            pass
+
+    return False
+
+
+
+
+def normalize_text(s: str) -> str:
+    if not s:
+        return ""
+    s = s.strip()
+    # comprime righe vuote multiple in una sola
+    s = re.sub(r'\n\s*\n+', '\n', s)
+    return s
+
+def make_nonexpanding(lbl: QLabel):
+    # evita che il QLabel “si allunghi” verticalmente
+    lbl.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+    lbl.setMargin(0)
+    lbl.setStyleSheet("margin:0; padding:0;")
+    lbl.setWordWrap(True)
+
+
+def normalize_text(s: str) -> str:
+    """Rimuove spazi ai bordi e comprime i blocchi vuoti in una sola riga vuota."""
+    if not s:
+        return ""
+    s = s.strip()
+    # sostituisci sequenze di righe vuote con una sola riga vuota
+    s = re.sub(r'\n\s*\n+', '\n', s)
+    return s
+
+def compact_label(text: str, bold: bool = False, align: Qt.AlignmentFlag | None = None) -> QLabel:
+    """QLabel senza margini/padding, wordwrap attivo, font bold opzionale."""
+    lbl = QLabel(normalize_text(text))
+    if bold:
+        f = lbl.font(); f.setBold(True); lbl.setFont(f)
+        lbl.setTextFormat(Qt.PlainText)   # niente HTML => niente margini paragrafo
+    lbl.setWordWrap(True)
+    lbl.setMargin(0)
+    if align is not None:
+        lbl.setAlignment(align)
+    # azzera anche via stylesheet (per skin "capoccione")
+    lbl.setStyleSheet("margin:0; padding:0;")
+    return lbl
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+def risorsa_locale(p): return os.path.join(APP_DIR, p)
+
+
+POSTER_FILMS_FOLDER  = risorsa_locale("poster_films")
+POSTER_SERIES_FOLDER = risorsa_locale("poster_series")
+CATALOGO_FILM  = risorsa_locale("catalogo_film.json")
+CATALOGO_SERIE = risorsa_locale("catalogo_serie.json")
+
+ICON_SIZE = QSize(120, 180)   # poster
+GRID_SIZE = QSize(140, 240)   # card (larghezza fissa => testo va a capo entro 140px)
+
+DETAILS_WIDTH = 350  # larghezza fissa colonna destra (scroll+contenuti)
+POSTER_W = 80
+POSTER_H = 120
+CARD_W   = POSTER_W 
+
+BG_COLOR = "#f5f5f5"   # colore di sfondo comune SX/DX
+
+FRANCHISE_FILM_FILE   = risorsa_locale("franchise_film.json")
+FRANCHISE_SERIES_FILE = risorsa_locale("franchise_series.json")
+
+
+PLACEHOLDER_IMG = risorsa_locale("Images/placeholder_mini.png")
+
+
+
+
+# --- Utils ---
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f) or []
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        print(f"[WARN] Errore lettura {path}: {e}")
+        return []
+
+def apri_file(path):
+    if not path:
+        return
+    if os.path.exists(path):
+        try:
+            os.startfile(path)  # Windows
+        except Exception:
+            webbrowser.open(path)
+    else:
+        QMessageBox.warning(None, "MasFlix", f"File non trovato:\n{path}")
+        
+def esegui_exe(nome_exe: str) -> bool:
+    """Esegue un .exe nella stessa cartella dell'app; mostra errori con QMessageBox."""
+    path = risorsa_locale(nome_exe)
+    if not os.path.exists(path):
+        QMessageBox.critical(None, "Errore",
+                             f"Impossibile trovare:\n{nome_exe}\n\nPercorso cercato:\n{path}")
+        return False
+    try:
+        creationflags = 0
+        if os.name == "nt":
+            CREATE_NO_WINDOW = 0x08000000
+            DETACHED_PROCESS = 0x00000008
+            creationflags = CREATE_NO_WINDOW | DETACHED_PROCESS
+        subprocess.Popen([path], cwd=os.path.dirname(path), shell=False, creationflags=creationflags)
+        return True
+    except Exception as e:
+        QMessageBox.critical(None, "Errore", f"Non riesco ad avviare {nome_exe}.\n\nDettagli: {e}")
+        return False
+
+
+def esegui_exe_con_argomenti(nome_exe: str, args_list=None) -> bool:
+    """Esegue un .exe passando argomenti; ritorna True/False come esito."""
+    path = risorsa_locale(nome_exe)
+    if not os.path.exists(path):
+        QMessageBox.critical(None, "Errore",
+                             f"Impossibile trovare:\n{nome_exe}\n\nPercorso cercato:\n{path}")
+        return False
+    try:
+        creationflags = 0
+        if os.name == "nt":
+            CREATE_NO_WINDOW = 0x08000000
+            DETACHED_PROCESS = 0x00000008
+            creationflags = CREATE_NO_WINDOW | DETACHED_PROCESS
+        subprocess.Popen([path, *(args_list or [])],
+                         cwd=os.path.dirname(path), shell=False, creationflags=creationflags)
+        return True
+    except Exception as e:
+        QMessageBox.critical(None, "Errore", f"Non riesco ad avviare {nome_exe}.\n\nDettagli: {e}")
+        return False
+
+
+def qp_from_poster(folder, poster_name, size: QSize):
+    # percorso poster richiesto
+    p = os.path.join(folder, os.path.basename(poster_name or ""))
+
+    # se non esiste o è nullo, fallback al placeholder
+    if not os.path.exists(p) or not poster_name:
+        p = risorsa_locale("Images/placeholder_mini.png")
+
+    pm = QPixmap(p)
+    if pm.isNull():
+        # fallback estremo: placeholder
+        p = risorsa_locale("Images/placeholder_mini.png")
+        pm = QPixmap(p)
+
+    return pm.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+
+# --- Widget cliccabile per card (per episodi/stagioni) ---
+class ClickableFrame(QFrame):
+    def __init__(self, on_click, select_callback=None):
+        super().__init__()
+        self._on_click = on_click
+        self._select_callback = select_callback
+        self.setCursor(Qt.PointingHandCursor)
+
+        # Stati interni
+        self._hover = False
+        self._selected = False
+        
+        self._title_lbl = None  # QLabel del titolo (per evidenziazione mirata)
+
+
+        # Fondamentale: background disegnato da noi
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setMouseTracking(True)          # per ricevere enter/leave in modo affidabile
+
+        # Nome per eventuali stili futuri (non necessari ora)
+        self.setObjectName("seriesCard")
+
+    
+        # Riferimento opzionale alla QLabel del titolo (per highlight mirato)
+        self._title_lbl = None
+# API per la selezione
+    def setSelected(self, val: bool):
+        self._selected = bool(val)
+        # Se usi anche la property per gli style esterni, lasciala pure:
+        # self.setProperty("sel", self._selected)
+        # self.style().unpolish(self); self.style().polish(self)
+
+        self._apply_title_style()
+        self.update()
+        
+    def bind_title_label(self, lbl):
+        """Collega la QLabel del titolo a questa card per evidenziare SOLO questa card."""
+        self._title_lbl = lbl
+        self._apply_title_style()
+
+    def _apply_title_style(self):
+        # Evita crash se non c'è ancora la label
+        if self._title_lbl is None:
+            return
+        # Evidenzia solo se la card è in hover o selezionata
+        if getattr(self, "_selected", False) or getattr(self, "_hover", False):
+            self._title_lbl.setStyleSheet("color:#000; background:#eaf6ff; border-radius:4px; padding:2px 4px;")
+        else:
+            self._title_lbl.setStyleSheet("color:#222; background:transparent; padding:0;")
+  
+
+    def enterEvent(self, e):
+        self._hover = True
+        self._apply_title_style()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self._apply_title_style()
+        super().leaveEvent(e)
+
+
+    def mousePressEvent(self, ev):
+        if callable(self._select_callback):
+            self._select_callback(self)   # deseleziona le altre
+        self.setSelected(True)
+        if callable(self._on_click):
+            self._on_click()
+        super().mousePressEvent(ev)
+
+    def paintEvent(self, e):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        # Colori riempimento
+        if self._selected:
+            fill = QColor("#d7ecff")   # selezione
+            stroke = QColor("#b9defe") # bordo selezione
+        elif self._hover:
+            fill = QColor("#eaf6ff")   # hover
+            stroke = QColor("#cfeeff") # bordo hover
+        else:
+            fill = QColor(0, 0, 0, 0)
+            stroke = None
+
+        r = self.rect().adjusted(1, 1, -1, -1)  # un filo dentro per l’anti-alias
+        path = QPainterPath()
+        path.addRoundedRect(r, 8, 8)
+
+        if fill.alpha() > 0:
+            painter.fillPath(path, fill)
+
+        # Disegna SEMPRE il bordo se hover/selected (così si vede anche senza padding)
+        if stroke is not None:
+            pen = QPen(stroke, 2)
+            painter.setPen(pen)
+            painter.drawPath(path)
+
+        super().paintEvent(e)
+
+
+# --- Pannello Dettagli con scroll e clear ricorsivo ---
+    def bind_title_label(self, lbl):
+        """Collega la QLabel del titolo a questa card per gestire highlight mirato."""
+        self._title_lbl = lbl
+        self._apply_title_style()
+
+    def _apply_title_style(self):
+        if not self._title_lbl:
+            return
+        if self._selected or self._hover:
+            self._title_lbl.setStyleSheet("color:#000; background:#eaf6ff; border-radius:4px; padding:2px 4px;")
+        else:
+            self._title_lbl.setStyleSheet("color:#222; background:transparent; padding:0;")
+
+class ScrollDetails(QWidget):
+    def __init__(self):
+        super().__init__()
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(0,0,0,0)
+
+        self._area = QScrollArea()
+        self._area.setWidgetResizable(True)
+        self._root.addWidget(self._area)
+
+        self._wrap = QWidget()
+        self._area.setWidget(self._wrap)
+        self._wrap.setStyleSheet(f"background:{BG_COLOR}; QLabel {{ margin:0; padding:0; }}")
+        self._area.viewport().setStyleSheet(f"background:{BG_COLOR};")  # assicura lo stesso colore anche nel viewport
+        self._area.setFrameShape(QFrame.NoFrame)  # estetica: niente bordino
+        
+        self._area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+
+
+        self.v = QVBoxLayout(self._wrap)
+        self.v.setContentsMargins(12,12,12,12)
+        self.v.setSpacing(6)
+
+    def _clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            lay = item.layout()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+            elif lay is not None:
+                self._clear_layout(lay)
+                lay.setParent(None)
+
+    def clear(self):
+        self._clear_layout(self.v)
+
+# --- Dettagli Film ---
+class DettagliFilm(ScrollDetails):
+    def __init__(self):
+        super().__init__()
+        self._file = None
+
+    def mostra(self, it: dict):
+        self.clear()
+        self._file = it.get("file")
+        titolo = it.get("titolo","Sconosciuto")
+        anno   = it.get("anno")
+        generi = ", ".join(it.get("generi",[])) if it.get("generi") else ""
+        descr  = it.get("descrizione","")
+        url    = it.get("url")
+
+        lblTit = QLabel(f"<b>{titolo}</b>")
+        lblTit.setAlignment(Qt.AlignHCenter)
+        lblTit.setWordWrap(True)
+        lblTit.setStyleSheet("font-size: 20pt;")  # imposta esplicitamente la dimensione
+        self.v.addWidget(lblTit)
+
+
+
+        meta = []
+        if anno:   meta.append(f"Anno: {anno}")
+        if generi: meta.append(f"Genere: {generi}")
+        if meta:
+            m = QLabel("  •  ".join(meta)); m.setWordWrap(True)
+            self.v.addWidget(m)
+
+        if descr:
+            d = QLabel(descr); d.setWordWrap(True)
+            self.v.addWidget(d)
+
+        hb = QHBoxLayout()
+        hb.addStretch(1)  # << centra tutto il gruppo
+        if self._file:
+            btnPlay = QPushButton("▶️ Play")
+            btnPlay.clicked.connect(lambda: apri_file(self._file))
+            hb.addWidget(btnPlay)
+        if url:
+            btnTMDb = QPushButton("🌐 TMDb")
+            btnTMDb.clicked.connect(lambda: webbrowser.open(url))
+            hb.addWidget(btnTMDb)
+        hb.addStretch(1)  # <<
+        self.v.addLayout(hb)
+
+
+        poster = it.get("poster") or it.get("poster_path")
+        pm = qp_from_poster(POSTER_FILMS_FOLDER, poster, QSize(320, 480))
+        if not pm.isNull():
+            img = QLabel(alignment=Qt.AlignHCenter)
+            img.setPixmap(pm)
+            self.v.addWidget(img)
+
+# --- Dettagli Serie (Serie → Stagioni → Episodi → Dettaglio episodio) ---
+class DettagliSerie(ScrollDetails):
+    def __init__(self):
+        super().__init__()
+        self.serie = None
+        self.stagione = None
+
+    def mostra_serie(self, serie: dict):
+        self.clear()
+        self.serie = serie
+        self.stagione = None
+
+        titolo = serie.get("titolo","Sconosciuto")
+        descr  = serie.get("descrizione","")
+        anno   = serie.get("anno")
+        generi = ", ".join(serie.get("generi",[])) if serie.get("generi") else ""
+        url    = serie.get("url")
+
+        # --- Titolo serie: grande, in grassetto, centrato ---
+        t = QLabel(titolo)
+        f = t.font()
+        f.setBold(True)
+        f.setPointSize(int(f.pointSize() * 2))   # ~doppio della dimensione corrente
+        t.setFont(f)
+        t.setWordWrap(True)
+        t.setAlignment(Qt.AlignHCenter)
+        self.v.addWidget(t)
+
+        meta = []
+        if anno:   meta.append(f"Anno: {anno}")
+        if generi: meta.append(f"Genere: {generi}")
+        if meta:
+            m = QLabel("  •  ".join(meta)); m.setWordWrap(True)
+            self.v.addWidget(m)
+
+        if descr:
+            d = QLabel(descr); d.setWordWrap(True)
+            self.v.addWidget(d)
+
+        if url:
+            btnTMDb = QPushButton("🌐 TMDb")
+            btnTMDb.clicked.connect(lambda: webbrowser.open(url))
+            hb = QHBoxLayout(); hb.addWidget(btnTMDb); hb.addStretch(1)
+            self.v.addLayout(hb)
+
+        # ----- GRIGLIA STAGIONI (non espandente) -----
+        lbl_stag = QLabel("<b>Stagioni</b>")
+        lbl_stag.setAlignment(Qt.AlignHCenter)   # << centrato
+        self.v.addWidget(lbl_stag)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)   # niente margini attorno alla griglia
+        grid.setHorizontalSpacing(3)
+        grid.setVerticalSpacing(6)           # << mancavano le parentesi!
+
+        stagioni = serie.get("stagioni", [])
+        col = row = 0
+        for st in stagioni:
+            card = self._card_stagione(st)
+            grid.addWidget(card, row, col)
+            col += 1
+            if col >= 2:   # << 2 per riga
+                col = 0
+                row += 1
+
+        w = QWidget()
+        w.setLayout(grid)
+        w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)  # non espandere in verticale
+        self.v.addWidget(w)
+
+        # Parcheggia lo spazio extra in fondo (non in mezzo)
+        self.v.addStretch(1)
+
+    def _card_stagione(self, st: dict) -> QWidget:
+        wrap = ClickableFrame(on_click=lambda: self.mostra_episodi(st))
+        wrap.setFixedWidth(CARD_W)  # <<< card larga come il poster
+        wrap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Maximum)
+
+        lay = QVBoxLayout(wrap)
+        lay.setContentsMargins(6, 6, 6, 6)  # padding: fa “emergere” il background dipinto
+        lay.setSpacing(6)
+
+
+        poster_nome = st.get("poster_url") or (self.serie.get("poster_path") if self.serie else "")
+        pm = qp_from_poster(POSTER_SERIES_FOLDER, poster_nome, QSize(POSTER_W, POSTER_H))
+        img = QLabel(alignment=Qt.AlignHCenter)
+        if not pm.isNull():
+            img.setPixmap(pm)
+        lay.addWidget(img)
+
+        lbl = QLabel(f"<b>Stagione {st.get('numero')}</b>")
+        lbl.setAlignment(Qt.AlignHCenter)
+        lbl.setWordWrap(True)
+        lbl.setFixedWidth(CARD_W)  # <<< forza il wrapping al width poster
+        lay.addWidget(lbl)
+        return wrap
+
+
+    def mostra_episodi(self, stagione: dict):
+        self.clear()
+        self.stagione = stagione
+
+        btnBack = QPushButton("← Torna alle stagioni")
+        btnBack.clicked.connect(lambda: self.mostra_serie(self.serie))
+        self.v.addWidget(btnBack)
+
+        titolo = self.serie.get("titolo","Sconosciuto") if self.serie else "Serie"
+        hdr = QLabel(f"<b>{titolo} — Stagione {stagione.get('numero')}</b>")
+        hdr.setAlignment(Qt.AlignHCenter)  # centrato
+        hdr.setStyleSheet("margin-bottom: 12px;")  # spazio sotto la scritta
+        self.v.addWidget(hdr)
+
+
+        # ----- GRIGLIA EPISODI (non espandente) -----
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)       # << niente margini attorno alla griglia
+        grid.setHorizontalSpacing(3)
+        grid.setVerticalSpacing(6)
+
+        col = row = 0
+        poster_nome = stagione.get("poster_url") or (self.serie.get("poster_path") if self.serie else "")
+
+        episodi = stagione.get("episodi", [])
+        col = row = 0
+        for idx, ep in enumerate(episodi):
+            card = self._card_episodio(ep, poster_nome, idx)
+            grid.addWidget(card, row, col)
+            col += 1
+            if col >= 2:   # << 2 per riga
+                col = 0
+                row += 1
+
+
+
+        w = QWidget()
+        w.setLayout(grid)
+        w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)  # << NON espandere in verticale
+        self.v.addWidget(w)
+
+        # Back anche in fondo
+        btnBackBottom = QPushButton("← Torna alle stagioni")
+        btnBackBottom.clicked.connect(lambda: self.mostra_serie(self.serie))
+        self.v.addWidget(btnBackBottom)
+
+        # Parcheggia lo spazio extra IN FONDO
+        self.v.addStretch(1)
+
+
+
+    def _card_episodio(self, ep: dict, poster_nome: str, idx: int) -> QWidget:
+        # Card cliccabile -> apre direttamente dettagli episodio
+        wrap = ClickableFrame(on_click=lambda: self.mostra_dettagli_episodio(ep))
+        wrap.setFixedWidth(CARD_W)                  # card larga come il poster
+        wrap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Maximum)
+
+        lay = QVBoxLayout(wrap)
+        # padding come le stagioni -> lascia spazio perché hover/selected si veda
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(6)
+
+        # 1) NUMERO EPISODIO (in alto)
+        n = ep.get("numero")
+        lblNum = QLabel(f"Episodio {n}")
+        lblNum.setAlignment(Qt.AlignHCenter)
+        lblNum.setWordWrap(True)
+        lblNum.setFixedWidth(CARD_W)
+        lay.addWidget(lblNum)
+
+        # 2) LOCANDINA (in mezzo)
+        pm = qp_from_poster(POSTER_SERIES_FOLDER, poster_nome, QSize(POSTER_W, POSTER_H))
+        img = QLabel(alignment=Qt.AlignHCenter)
+        if not pm.isNull():
+            img.setPixmap(pm)
+        lay.addWidget(img)
+
+        # 3) TITOLO (in basso)
+        titolo_ep = ep.get("titolo", "Episodio")
+        lblTit = QLabel(f"<b>{titolo_ep}</b>")
+        lblTit.setAlignment(Qt.AlignHCenter)
+        lblTit.setWordWrap(True)
+        lblTit.setFixedWidth(CARD_W)
+        lay.addWidget(lblTit)
+
+        # IMPORTANTE: rendi trasparenti ai mouse events i figli,
+        # così il ClickableFrame riceve enter/leave e dipinge hover/selected.
+        lblNum.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        img.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lblTit.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+        return wrap
+
+
+
+    def _find_episode_position(self):
+        """Ritorna (idx_stagione, idx_ep) dell'episodio corrente dentro self.serie."""
+        if not self.serie or not self.stagione or not self._current_ep:
+            return (-1, -1)
+        stagioni = self.serie.get("stagioni", [])
+        try:
+            s_idx = stagioni.index(self.stagione)
+        except ValueError:
+            return (-1, -1)
+        eps = self.stagione.get("episodi", [])
+        try:
+            e_idx = eps.index(self._current_ep)
+        except ValueError:
+            return (s_idx, -1)
+        return (s_idx, e_idx)
+
+    def _go_prev_episode(self):
+        s_idx, e_idx = self._find_episode_position()
+        if s_idx < 0:
+            return
+        stagioni = self.serie.get("stagioni", [])
+        eps = self.stagione.get("episodi", [])
+        # Prec in stessa stagione
+        if e_idx > 0:
+            self.mostra_dettagli_episodio(eps[e_idx - 1])
+            return
+        # Vai alla stagione precedente, ultimo episodio
+        if s_idx > 0:
+            prev_st = stagioni[s_idx - 1]
+            prev_eps = prev_st.get("episodi", [])
+            if prev_eps:
+                self.stagione = prev_st
+                self.mostra_dettagli_episodio(prev_eps[-1])
+
+    def _go_next_episode(self):
+        s_idx, e_idx = self._find_episode_position()
+        if s_idx < 0:
+            return
+        stagioni = self.serie.get("stagioni", [])
+        eps = self.stagione.get("episodi", [])
+        # Succ nella stessa stagione
+        if 0 <= e_idx < len(eps) - 1:
+            self.mostra_dettagli_episodio(eps[e_idx + 1])
+            return
+        # Vai alla stagione successiva, primo episodio
+        if s_idx < len(stagioni) - 1:
+            next_st = stagioni[s_idx + 1]
+            next_eps = next_st.get("episodi", [])
+            if next_eps:
+                self.stagione = next_st
+                self.mostra_dettagli_episodio(next_eps[0])
+
+    def mostra_dettagli_episodio(self, ep: dict):
+        self.clear()
+        self._current_ep = ep  # per prev/next
+        # compattiamo un po’ tutto questo pannello
+        self.v.setSpacing(4)
+
+        # back (in alto)
+        btnBackTop = QPushButton("← Torna agli episodi")
+        btnBackTop.clicked.connect(lambda: self.mostra_episodi(self.stagione))
+        self.v.addWidget(btnBackTop)
+
+        s_num = self.stagione.get("numero") if self.stagione else "?"
+        e_num = ep.get("numero")
+
+        # Header centrato + titolo molto più grande
+        headerWrap = QWidget()
+        headerLay = QVBoxLayout(headerWrap)
+        headerLay.setContentsMargins(0, 0, 0, 0)
+        headerLay.setSpacing(2)
+
+        # riga: Stagione N • Episodio M  (centrata)
+        header = QLabel(f"Stagione {s_num} • Episodio {e_num}")
+        hf = header.font()
+        hf.setBold(True)
+        header.setFont(hf)
+        header.setAlignment(Qt.AlignHCenter)      # << centrato
+        header.setWordWrap(True)
+        header.setStyleSheet("margin:0; padding:0;")
+        make_nonexpanding(header)
+
+        # titolo episodio: centrato + almeno il doppio della dimensione
+        titolo = QLabel(ep.get('titolo','Episodio'))
+        tf = titolo.font()
+        base_pt = tf.pointSize() if tf.pointSize() > 0 else 10
+        tf.setPointSize(max(18, base_pt * 2))     # << ~doppio, minimo 18pt
+        tf.setBold(True)
+        titolo.setFont(tf)
+        titolo.setAlignment(Qt.AlignHCenter)      # << centrato
+        titolo.setWordWrap(True)
+        titolo.setStyleSheet("margin:0; padding:0;")
+        make_nonexpanding(titolo)
+
+        headerLay.addWidget(header)
+        headerLay.addWidget(titolo)
+        self.v.addWidget(headerWrap)
+
+
+        
+        # Descrizione: usa QTextEdit read-only con wrap ovunque (anche su parole lunghissime)
+        # Descrizione: QTextEdit read-only, senza frame/scrollbar, altezza auto
+        desc_text = normalize_text(ep.get("descrizione",""))
+        if desc_text:
+            desc = QTextEdit()
+            desc.setReadOnly(True)
+            desc.setAcceptRichText(False)
+            desc.setFrameShape(QFrame.NoFrame)
+            desc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            desc.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            desc.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+            desc.setStyleSheet("margin-top:2px; padding:0;")
+            desc.setFocusPolicy(Qt.NoFocus)
+            desc.setText(desc_text)
+
+            # calcolo larghezza utile e altezza necessaria
+            avail_w = self._area.viewport().width() - 24  # margini del layout
+            if avail_w < 50:
+                avail_w = DETAILS_WIDTH - 24
+            desc.document().setDocumentMargin(2)
+            desc.document().setTextWidth(avail_w)
+            needed_h = int(desc.document().size().height()) + 2
+            desc.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+            desc.setFixedHeight(needed_h)
+
+            self.v.addWidget(desc)
+
+
+
+        # Barra comandi: Prev | Play | Next  (Play al centro)
+        hb = QHBoxLayout()
+        # se NON c'è descrizione, ancora più attaccati al titolo
+        hb.setContentsMargins(0, 2 if desc_text else 0, 0, 0)
+        hb.setSpacing(6)
+
+        btnPrev = QPushButton("⏮️ Precedente")
+        btnPrev.setToolTip("Episodio precedente")
+        btnPrev.clicked.connect(self._go_prev_episode)
+
+        btnNext = QPushButton("⏭️ Successivo")
+        btnNext.setToolTip("Episodio successivo")
+        btnNext.clicked.connect(self._go_next_episode)
+        
+        #btnPrev.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        #btnNext.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+
+
+
+        hb.addStretch(1)
+        hb.addWidget(btnPrev)
+
+        if ep.get("file"):
+            btnPlay = QPushButton("▶️ Play")
+            btnPlay.clicked.connect(lambda: apri_file(ep["file"]))
+            hb.addWidget(btnPlay)
+
+        hb.addWidget(btnNext)
+        hb.addStretch(1)
+
+        self.v.addLayout(hb)
+        # Parcheggia lo spazio extra IN FONDO
+        self.v.addStretch(1)
+
+
+    # --- Main Window ---
+class MasFlixQt(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("MasFlix   v. 3.0")
+        ico = risorsa_locale("MasFlix.ico")
+        if os.path.exists(ico):
+            self.setWindowIcon(QIcon(ico))
+        # Evidenza hover/selected SOLO per le card Serie (colonna sinistra)
+        self.setStyleSheet("""
+        QFrame#seriesCard {
+            border-radius: 8px;
+        }
+        QFrame#seriesCard[hover="true"] {
+            background: #eaf6ff;     /* hover: azzurrino */
+        }
+        QFrame#seriesCard[selected="true"] {
+            background: #d7ecff;     /* selezione: azzurrino più marcato */
+        }
+        """)
+
+        # Toolbar filtri
+        tb = QToolBar("Filtri"); self.addToolBar(tb)
+
+        # immagine mini logo
+        img_path = risorsa_locale("Images/logo_mini.png")
+        if os.path.exists(img_path):
+            lblLogo = QLabel()
+            # Cambia qui l’altezza (es. 24 invece di 20)
+            lblLogo.setPixmap(QPixmap(img_path).scaledToHeight(34, Qt.SmoothTransformation))
+            tb.addWidget(lblLogo)
+
+            # Aggiungi un piccolo spazio dopo l’immagine (es. 8px)
+            spacer = QWidget()
+            spacer.setFixedWidth(8)
+            tb.addWidget(spacer)
+
+
+        tb.addWidget(QLabel("Catalogo: "))
+        self.cmbCat = QComboBox(); self.cmbCat.addItems(["Film", "Serie"])
+
+
+        tb.addWidget(self.cmbCat)
+
+        tb.addSeparator()
+        tb.addWidget(QLabel("Cerca: "))
+
+        self.txtSearch = QLineEdit()
+        self.txtSearch.setPlaceholderText("titolo, attori, generi...")
+        self.txtSearch.setClearButtonEnabled(True)
+
+        # Limita la larghezza
+        self.txtSearch.setFixedWidth(150)  # << cambia 300 con la misura che preferisci
+
+        tb.addWidget(self.txtSearch)
+
+        tb.addSeparator()
+        tb.addWidget(QLabel("Anno: "))
+        self.cmbAnno = QComboBox()
+        self.cmbAnno.addItem("Tutti")
+        tb.addWidget(self.cmbAnno)
+
+        tb.addSeparator()
+        tb.addWidget(QLabel("Genere: "))
+        self.cmbGenere = QComboBox()
+        self.cmbGenere.addItem("Tutti")
+        tb.addWidget(self.cmbGenere)
+        
+        
+        # Spacer elastico a destra
+        rightStretch = QWidget()
+        rightStretch.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(rightStretch)
+
+        # Pulsante Strumenti -> apre finestrella
+        btnStrumenti = QPushButton("⚙️ Strumenti")
+        btnStrumenti.clicked.connect(self._open_tools_dialog)
+        tb.addWidget(btnStrumenti)
+
+
+        # segnali filtri
+        self.cmbAnno.activated.connect(lambda _=None: self._refilter())
+        self.cmbGenere.activated.connect(lambda _=None: self._refilter())
+
+
+        # Splitter: sinistra (lista), destra (dettagli)
+        splitter = QSplitter()
+        self.setCentralWidget(splitter)
+        
+        # --- colonna sinistra ---
+        leftWrap = QWidget()
+        leftLay = QVBoxLayout(leftWrap)
+        leftLay.setContentsMargins(0, 0, 0, 0)
+        leftLay.setSpacing(0)
+
+        # spazio extra sotto la toolbar
+        leftLay.addSpacing(10)   # margine visivo tra toolbar e locandine
+        # Colore di sfondo identico alla colonna destra
+        leftWrap.setStyleSheet(f"background:{BG_COLOR};")
+
+
+
+        self.list = QListWidget()
+        self._config_list_widget(self.list)
+        
+     
+        self.list.setTextElideMode(Qt.ElideNone)   # <<< evita i "..."
+        self.list.setWrapping(True)
+        self.list.setWordWrap(True)
+        self.list.setTextElideMode(Qt.ElideNone)
+
+
+        
+        # Sfondo e scrollbar coerenti con la colonna destra
+        self.list.setFrameShape(QFrame.NoFrame)
+        self.list.setStyleSheet(f"""
+        /* Sfondo lista */
+        QListWidget {{
+            background: {BG_COLOR};
+            border: 0;
+        }}
+
+        /* Celle: trasparenti di base */
+        QListWidget::item {{
+            background: transparent;
+            border-radius: 6px;    /* leggero smusso per hover/selected più gradevole */
+            padding: 1px;          /* un filo di respiro */
+        }}
+
+        /* Hover (passaggio mouse): azzurrino molto chiaro */
+        QListWidget::item:hover {{
+            background: #eaf6ff;   /* azzurrino chiarissimo */
+        }}
+
+        /* Selezione attiva (finestra attiva) */
+        QListWidget::item:selected:active {{
+            background: #d7ecff;   /* azzurrino chiaro per la selezione */
+            color: black;           /* testo leggibile */
+        }}
+
+        /* Selezione quando la finestra non è attiva */
+        QListWidget::item:selected:!active {{
+            background: #e2f1ff;
+            color: black;
+        }}
+
+        /* Scrollbar coerente */
+        QScrollBar:vertical {{
+            background: {BG_COLOR};
+            width: 10px;
+            margin: 0;
+        }}
+        QScrollBar::handle:vertical {{
+            background: #bcbcbc;
+            min-height: 24px;
+            border-radius: 4px;
+        }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+            height: 0;
+        }}
+        QScrollBar::sub-page:vertical, QScrollBar::add-page:vertical {{
+            background: transparent;
+        }}
+        """)
+       
+        leftLay.addWidget(self.list)   # << AGGIUNGI la lista nel layout sinistro
+        
+        # --- Vista alternativa per le SERIE: header "Serie TV/Anime" + griglie ---
+        self.seriesArea = QScrollArea()
+        self.seriesArea.setWidgetResizable(True)
+
+        self.seriesRoot = QWidget()
+        self.seriesArea.setWidget(self.seriesRoot)
+        
+        # Stile identico alla QListWidget (coerenza hover/scrollbar)
+        self.seriesArea.setStyleSheet(f"""
+         QScrollArea {{ background:{BG_COLOR}; border:0; }}
+         QScrollBar:vertical {{
+           background: {BG_COLOR};
+           width: 10px; margin: 0;
+         }}
+         QScrollBar::handle:vertical {{
+           background: #bcbcbc;
+           min-height: 24px; border-radius: 4px;
+         }}
+         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+         QScrollBar::sub-page:vertical, QScrollBar::add-page:vertical {{ background: transparent; }}
+        """)
+
+
+        self.seriesV = QVBoxLayout(self.seriesRoot)
+        self.seriesV.setContentsMargins(8, 6, 8, 6)
+        self.seriesV.setSpacing(10)
+
+        self.seriesRoot.setStyleSheet(f"""
+          QWidget {{ background:{BG_COLOR}; }}
+          QLabel#title {{ color:#222; }}
+        """)
+
+
+        self.seriesArea.setFrameShape(QFrame.NoFrame)
+
+        leftLay.addWidget(self.seriesArea)
+        self.seriesArea.hide()  # di default mostriamo la QListWidget (Film)
+
+        # scroll “morbido” anche per la vista Serie
+        self.seriesArea.verticalScrollBar().setSingleStep(25)
+
+
+        splitter.addWidget(leftWrap)   # << AGGIUNGI il contenitore sinistro allo splitter
+
+
+        self.detailsFilm = DettagliFilm()
+        self.detailsSerie = DettagliSerie()
+        self.detailsWrap = QWidget(); self.detailsLayout = QVBoxLayout(self.detailsWrap)
+        self.detailsWrap.setMinimumWidth(DETAILS_WIDTH)
+        self.detailsWrap.setMaximumWidth(DETAILS_WIDTH)
+        self.detailsWrap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+
+        self.detailsWrap.setFixedWidth(DETAILS_WIDTH)
+        # opzionale: fa crescere solo la colonna sinistra quando ridimensioni
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+
+        self.detailsLayout.setContentsMargins(0,0,0,0)
+        self.detailsLayout.addWidget(self.detailsFilm)   # mostrare/occultare a seconda del tipo
+        self.detailsLayout.addWidget(self.detailsSerie)
+        splitter.addWidget(self.detailsWrap)
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, lambda: splitter.setSizes([self.width()-DETAILS_WIDTH, DETAILS_WIDTH]))
+        
+        splitter.setCollapsible(1, False)
+        splitter.setStretchFactor(0, 1)  # sinistra cresce
+        splitter.setStretchFactor(1, 0)  # destra non cresce
+
+
+        splitter.setSizes([1000, 500])
+
+        self.setStatusBar(QStatusBar())
+        # cache icone per velocizzare la lista
+        self._icon_cache = {}
+        self._placeholder_icon = QIcon(PLACEHOLDER_IMG)
+        
+        self._series_cards = []  # tiene le card attive per poterle deselezionare
+
+
+
+        # dati
+        self.data_film  = load_json(CATALOGO_FILM)
+        self.data_serie = load_json(CATALOGO_SERIE)
+        self.filtered   = []
+        
+        # franchise (per ordinamento come nel vecchio)
+        self.franchise_film   = load_franchise_folders(FRANCHISE_FILM_FILE)
+        self.franchise_series = load_franchise_folders(FRANCHISE_SERIES_FILE)
+
+        # signals
+        self.cmbCat.activated.connect(lambda _=None: self._refresh_all())
+        self.txtSearch.textChanged.connect(self._refilter)
+        self.list.itemClicked.connect(self._on_click_item)
+
+        self._refresh_all()
+        
+    def _open_tools_dialog(self):
+        # crea una sola istanza e riusala
+        if not hasattr(self, "_tools_dlg") or self._tools_dlg is None:
+            self._tools_dlg = ToolsDialog(self)
+        self._tools_dlg.show()
+        self._tools_dlg.raise_()
+        self._tools_dlg.activateWindow()
+
+    def _reload_data(self):
+        self.data_film  = load_json(CATALOGO_FILM)
+        self.data_serie = load_json(CATALOGO_SERIE)
+        self.franchise_film   = load_franchise_folders(FRANCHISE_FILM_FILE)
+        self.franchise_series = load_franchise_folders(FRANCHISE_SERIES_FILE)
+        self._populate_filters()
+        self._refilter()
+        if self.statusBar():
+            self.statusBar().showMessage("Cataloghi ricaricati", 2500)
+
+    def _reset_filters(self):
+        # azzera ricerca e combo; poi rifiltra
+        if hasattr(self, "txtSearch"):
+            self.txtSearch.clear()
+        if hasattr(self, "cmbAnno"):
+            self.cmbAnno.setCurrentIndex(0)   # "Tutti"
+        if hasattr(self, "cmbGenere"):
+            self.cmbGenere.setCurrentIndex(0) # "Tutti"
+       
+        self._refilter()
+        if self.statusBar():
+            self.statusBar().showMessage("Filtri reimpostati", 2000)
+
+    def _open_folder(self, path):
+        try:
+            if os.path.exists(path):
+                try:
+                    os.startfile(path)  # Windows
+                except Exception:
+                    webbrowser.open(f"file:///{path.replace(os.sep,'/')}")
+            else:
+                QMessageBox.warning(self, "MasFlix", f"Cartella non trovata:\n{path}")
+        except Exception as e:
+            QMessageBox.warning(self, "MasFlix", f"Errore apertura cartella:\n{e}")
+
+    
+          
+    def _series_select_only(self, who: QFrame):
+        for c in self._series_cards:
+            c.setSelected(c is who)
+
+        
+    def _populate_filters(self):
+        """Riempe i combo Anno/Genere in base al catalogo corrente."""
+        categoria = self.cmbCat.currentText()
+        base = self.data_film if categoria == "Film" else self.data_serie
+
+        anni = sorted({str(it.get("anno")) for it in base if it.get("anno")})
+        generi = sorted({g for it in base for g in it.get("generi", [])})
+
+        prev_anno = self.cmbAnno.currentText() if hasattr(self, "cmbAnno") else "Tutti"
+        prev_gen  = self.cmbGenere.currentText() if hasattr(self, "cmbGenere") else "Tutti"
+
+        self.cmbAnno.blockSignals(True)
+        self.cmbGenere.blockSignals(True)
+
+        self.cmbAnno.clear();   self.cmbAnno.addItem("Tutti");   self.cmbAnno.addItems(anni)
+        self.cmbGenere.clear(); self.cmbGenere.addItem("Tutti"); self.cmbGenere.addItems(generi)
+
+        if prev_anno in (["Tutti"] + anni):  self.cmbAnno.setCurrentText(prev_anno)
+        if prev_gen  in (["Tutti"] + generi): self.cmbGenere.setCurrentText(prev_gen)
+
+        self.cmbAnno.blockSignals(False)
+        self.cmbGenere.blockSignals(False)
+
+
+        
+    def _icon_for(self, folder: str, poster_name: str | None) -> QIcon:
+        key = (folder, os.path.basename(poster_name or ""))
+        if key in self._icon_cache:
+            return self._icon_cache[key]
+
+        path = os.path.join(folder, key[1]) if key[1] else ""
+        if not path or not os.path.exists(path):
+            icon = self._placeholder_icon
+        else:
+            # QIcon da file: lo scalerà la QListWidget in base a setIconSize(ICON_SIZE)
+            icon = QIcon(path)
+
+        self._icon_cache[key] = icon
+        return icon
+
+    def _config_list_widget(self, lw: QListWidget):
+        lw.setViewMode(QListWidget.IconMode)
+        lw.setResizeMode(QListWidget.Adjust)
+        lw.setMovement(QListWidget.Static)
+        lw.setIconSize(ICON_SIZE)          # 120x180
+        lw.setWordWrap(True)
+        lw.setUniformItemSizes(True)
+
+        # === I DUE NUMERI CHE TI INTERESSANO ===
+        GUTTER = 30        # spazio tra le locandine (px). Prova 6–10.
+        SIDE_MARGIN = 15   # margine orizzontale totale della cella oltre la locandina. Prova 6–12.
+        # =======================================
+
+        lw.setSpacing(GUTTER)
+
+        # Altezza cella (non tocca lo spazio orizzontale)
+        fm = lw.fontMetrics()
+        line_h = fm.lineSpacing()
+        max_lines = 3
+        text_h = line_h * max_lines
+        padding_v = 8
+        total_h = ICON_SIZE.height() + text_h + padding_v
+
+        # Larghezza cella: locandina + margine laterale
+        cell_w = ICON_SIZE.width() + SIDE_MARGIN
+        lw.setGridSize(QSize(cell_w, total_h))
+
+        # Scroll fluido (come prima)
+        lw.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        lw.verticalScrollBar().setSingleStep(25)
+
+
+    # --- Caricamento & filtro (no pagine) ---
+    def _refresh_all(self):
+        categoria = self.cmbCat.currentText()
+
+        if categoria == "Film":
+            # Film: resta la QListWidget classica
+            self.list.show()
+            self.seriesArea.hide()
+            self.detailsFilm.setVisible(True)
+            self.detailsSerie.setVisible(False)
+        else:
+            # Serie: usa la ScrollArea con due griglie + separatore "Anime"
+            self.list.hide()
+            self.seriesArea.show()
+            self.detailsFilm.setVisible(False)
+            self.detailsSerie.setVisible(True)
+
+        self._populate_filters()
+        self._refilter()
+
+
+
+    def _refilter(self):
+        txt = self.txtSearch.text().strip().lower()
+        categoria = self.cmbCat.currentText()
+        base = self.data_film if categoria == "Film" else self.data_serie
+
+        anno_sel   = self.cmbAnno.currentText()   if hasattr(self, "cmbAnno") else "Tutti"
+        genere_sel = self.cmbGenere.currentText() if hasattr(self, "cmbGenere") else "Tutti"
+
+        def hit(it):
+            if txt:
+                fields = ["titolo", "anno", "descrizione", "attori", "generi"]
+                for k in fields:
+                    v = it.get(k)
+                    if isinstance(v, list):
+                        v = " ".join(str(x) for x in v)
+                    if v and txt in str(v).lower():
+                        break
+                else:
+                    return False
+            if anno_sel != "Tutti" and str(it.get("anno")) != anno_sel:
+                return False
+            if genere_sel != "Tutti" and genere_sel not in it.get("generi", []):
+                return False
+            return True
+
+        filtered_all = [it for it in base if hit(it)]
+
+        if categoria == "Film":
+            self.filtered = sorted(filtered_all, key=lambda it: film_sort_key(it, self.franchise_film))
+        else:  # "Serie" -> Serie TV prima (False), Anime dopo (True)
+            self.filtered = sorted(
+                filtered_all,
+                key=lambda it: (
+                    is_anime_item(it),  # False per Serie TV, True per Anime => mette le Serie TV prima
+                    series_sort_key(it, self.franchise_series)
+                )
+            )
+
+        if categoria == "Film":
+            self._render_list()
+        else:
+            self._render_series_with_separator()
+
+
+
+
+
+
+    def _render_list(self):
+        # Pulisci la QListWidget (usata per Film e Serie)
+        self.list.clear()
+
+        categoria = self.cmbCat.currentText()
+        folder = POSTER_FILMS_FOLDER if categoria == "Film" else POSTER_SERIES_FOLDER
+
+        bold_font = QFont(); bold_font.setBold(True)
+
+        # Per coerenza con la config fatta in _config_list_widget
+        self.list.setUpdatesEnabled(False)
+
+        for it in self.filtered:
+            poster = it.get("poster") or it.get("poster_path")
+            icon = self._icon_for(folder, poster)
+
+            title = it.get("titolo", "Sconosciuto")
+            item = QListWidgetItem(icon, title)
+            item.setData(Qt.UserRole, it)
+            #item.setToolTip(title)
+            item.setTextAlignment(Qt.AlignHCenter | Qt.AlignTop)
+            item.setFont(bold_font)
+
+            # Altezza cella coerente con _config_list_widget
+            item.setSizeHint(self.list.gridSize())
+
+            self.list.addItem(item)
+
+        self.list.setUpdatesEnabled(True)
+        self.statusBar().showMessage(f"{len(self.filtered)} elementi")
+
+        # Placeholder pannello destro
+        if categoria == "Film":
+            self.detailsFilm.clear()
+            lbl = QLabel("Seleziona un film"); lbl.setAlignment(Qt.AlignHCenter)
+            self.detailsFilm.v.addWidget(lbl)
+        elif categoria == "Anime":
+            self.detailsSerie.clear()
+            lbl = QLabel("Seleziona un anime"); lbl.setAlignment(Qt.AlignHCenter)
+            self.detailsSerie.v.addWidget(lbl)
+        else:  # Serie
+            self.detailsSerie.clear()
+            lbl = QLabel("Seleziona una serie"); lbl.setAlignment(Qt.AlignHCenter)
+            self.detailsSerie.v.addWidget(lbl)
+
+
+
+
+    def _series_card(self, it):
+        """Card cliccabile: poster serie + titolo bold centrato (colonna sinistra)."""
+        wrap = ClickableFrame(
+            on_click=lambda it_=it: self.detailsSerie.mostra_serie(it_),
+            select_callback=self._series_select_only   # callback per gestire la selezione esclusiva
+        )
+        self._series_cards.append(wrap)                 # registra la card in elenco
+
+        wrap.setFixedWidth(GRID_SIZE.width())           # stessa larghezza card dei Film (140)
+        wrap.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Maximum)
+
+        lay = QVBoxLayout(wrap)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+
+        poster = it.get("poster") or it.get("poster_path")
+        pm = qp_from_poster(POSTER_SERIES_FOLDER, poster, ICON_SIZE)  # 120x180 come i Film
+        img = QLabel(alignment=Qt.AlignHCenter)
+        if not pm.isNull():
+            img.setPixmap(pm)
+        lay.addWidget(img)
+
+        title = QLabel((it.get("titolo") or it.get("title") or it.get("name") or "Sconosciuto"))
+        title.setObjectName("title")
+
+
+        title.setAlignment(Qt.AlignHCenter)
+        title.setWordWrap(True)
+        title.setFixedWidth(GRID_SIZE.width())
+        lay.addWidget(title)
+        
+        img.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        wrap.bind_title_label(title)
+return wrap
+
+
+    def _on_click_item(self, item: QListWidgetItem):
+        it = item.data(Qt.UserRole)
+        if not it:          # 🔧 se è un header, non fare nulla
+            return
+        if self.cmbCat.currentText() == "Film":
+            self.detailsFilm.mostra(it)
+        else:
+            self.detailsSerie.mostra_serie(it)
+            
+    def _clear_layout_widget(self, lay):
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+            elif it.layout() is not None:
+                self._clear_layout_widget(it.layout())
+
+    def _compute_columns(self) -> int:
+        # calcola quante card per riga in base alla larghezza disponibile
+        try:
+            w = self.seriesArea.viewport().width()
+        except Exception:
+            w = self.width()
+        cols = max(2, int((w - 16) / GRID_SIZE.width()))
+        return cols
+
+    def _make_separator(self, text="Anime"):
+        wrap = QWidget()
+        h = QHBoxLayout(wrap)
+        h.setContentsMargins(10, 14, 10, 14)  # più spazio sopra/sotto
+        h.setSpacing(8)
+
+        lbl = QLabel(text)
+        f = lbl.font()
+        f.setBold(True)
+        f.setPointSize(f.pointSize() + 3)   # un po' più grande
+        lbl.setFont(f)
+        lbl.setStyleSheet("color:#333;")
+
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setFrameShadow(QFrame.Sunken)
+
+        h.addWidget(lbl, 0, Qt.AlignVCenter | Qt.AlignLeft)  # etichetta a sinistra
+        h.addWidget(line, 1)                                 # linea che riempie a destra
+        return wrap
+
+
+    def _make_grid_cards(self, items: list, cols: int) -> QWidget:
+        wrap = QWidget()
+        grid = QGridLayout(wrap)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(8)
+
+        r = c = 0
+        for it in items:
+            card = self._series_card(it)  # usa già hover/selected con ClickableFrame
+            grid.addWidget(card, r, c)
+            c += 1
+            if c >= cols:
+                c = 0
+                r += 1
+        return wrap
+
+    def _render_series_with_separator(self):
+        # Ricostruisce la colonna sinistra solo per la vista Serie
+        self._series_cards.clear()
+        self._clear_layout_widget(self.seriesV)
+
+        tv = [it for it in self.filtered if not is_anime_item(it)]
+        an = [it for it in self.filtered if is_anime_item(it)]
+        cols = self._compute_columns()
+
+        if tv:
+            self.seriesV.addWidget(self._make_grid_cards(tv, cols))
+
+        if an:
+            self.seriesV.addWidget(self._make_separator("Anime"))
+            self.seriesV.addWidget(self._make_grid_cards(an, cols))
+
+        self.seriesV.addStretch(1)
+        
+        
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # Ridisegna le griglie solo quando sei nella vista Serie
+        if self.cmbCat.currentText() == "Serie" and self.seriesArea.isVisible():
+            self._render_series_with_separator()
+
+
+            
+class ToolsDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("Strumenti MasFlix")
+        self.setWindowFlag(Qt.Tool)
+        self.setModal(False)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(10)
+
+        # Titolo
+        title = QLabel("Strumenti MasFlix")
+        f = title.font(); f.setBold(True); f.setPointSize(f.pointSize() + 2)
+        title.setFont(f)
+        title.setAlignment(Qt.AlignHCenter)
+        v.addWidget(title)
+        v.addSpacing(4)
+
+        # --- Misure uniformi per i pulsanti ---
+        labels = [
+            "Aggiorna override TMDb",
+            "Aggiorna catalogo",
+            "Crea catalogo HTML/PDF",
+            "Gestisci gruppi (Film/Serie)",
+            "Chiudi",
+        ]
+        fm = self.fontMetrics()
+        btn_w = max(fm.horizontalAdvance(t) for t in labels) + 32  # padding orizzontale
+        btn_h = 38  # altezza più “corposa”
+        
+        # dentro class ToolsDialog:
+       
+
+        def add_btn(text, handler):
+            btn = QPushButton(text)
+            btn.setFixedSize(btn_w, btn_h)
+            # non farlo allargare: resta centrato e della larghezza giusta
+            row = QHBoxLayout()
+            row.addStretch(1)
+            row.addWidget(btn)
+            row.addStretch(1)
+            v.addLayout(row)
+            if handler:
+                btn.clicked.connect(handler)
+            return btn
+
+        # Pulsanti (tutti uguali per dimensione e allineamento)
+        add_btn("Aggiorna override TMDb", self._dlg_selettore_override)
+        add_btn("Aggiorna catalogo",      self._dlg_aggiorna_catalogo)
+        add_btn("Crea catalogo HTML/PDF", self._dlg_generatore_catalogo)
+        add_btn("Gestisci gruppi (Film/Serie)", self._dlg_gestisci_gruppi)
+
+        v.addSpacing(2)
+        add_btn("Chiudi", self.close)
+
+        # opzionale: dimensione minima del dialog in base ai pulsanti
+        self.setMinimumWidth(btn_w + 40)
+        
+        
+    def _ask_yes_no(self, parent, titolo, testo):
+        box = QMessageBox(parent)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(titolo)
+        box.setText(testo)
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        # Etichette in italiano
+        box.button(QMessageBox.Yes).setText("Sì")
+        box.button(QMessageBox.No).setText("No")
+        return box.exec() == QMessageBox.Yes
+
+    # ---------- utilità ----------
+    def _center_over_parent(self, dlg: QDialog):
+        parent = self.parentWidget()
+        dlg.adjustSize()
+        if parent:
+            pg = parent.frameGeometry()
+            dg = dlg.frameGeometry()
+            dg.moveCenter(pg.center())
+            dlg.move(dg.topLeft())
+
+    def _exec_modal(self, dlg: QDialog):
+        self._center_over_parent(dlg)
+        dlg.exec()
+
+    # ---------- finestrelle secondarie (identiche a prima) ----------
+    def _dlg_selettore_override(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Aggiorna override")
+        dlg.setModal(True)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Su quale catalogo vuoi aggiornare gli override?"))
+
+        rbFilm = QRadioButton("Film"); rbFilm.setChecked(True)
+        rbSerie = QRadioButton("Serie TV")
+        lay.addWidget(rbFilm); lay.addWidget(rbSerie)
+
+        row = QHBoxLayout()
+        btnApri = QPushButton("Apri")
+        btnAnnulla = QPushButton("Annulla")
+        row.addStretch(1); row.addWidget(btnApri); row.addWidget(btnAnnulla)
+        lay.addLayout(row)
+
+        def apri():
+            exe = "Aggiorna_override_film.exe" if rbFilm.isChecked() else "Aggiorna_override_serie.exe"
+            if esegui_exe(exe):
+                dlg.accept()
+
+        btnApri.clicked.connect(apri)
+        btnAnnulla.clicked.connect(dlg.reject)
+        self._exec_modal(dlg)
+
+    def _dlg_aggiorna_catalogo(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Aggiorna catalogo")
+        dlg.setModal(True)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Quale catalogo vuoi aggiornare?"))
+
+        rbFilm = QRadioButton("Film"); rbFilm.setChecked(True)
+        rbSerie = QRadioButton("Serie TV")
+        lay.addWidget(rbFilm); lay.addWidget(rbSerie)
+
+        row = QHBoxLayout()
+        btnProc = QPushButton("Procedi")
+        btnAnn  = QPushButton("Annulla")
+        row.addStretch(1); row.addWidget(btnProc); row.addWidget(btnAnn)
+        lay.addLayout(row)
+
+        def procedi():
+            msg = ("Stai per aggiornare il catalogo; quello esistente verrà eliminato.\n\n"
+                   "Vuoi continuare?")
+            if self._ask_yes_no(dlg, "Attenzione!", msg):
+                exe = "Cataloga_Film.exe" if rbFilm.isChecked() else "Cataloga_Serie.exe"
+                if esegui_exe(exe):
+                    dlg.accept()
+
+        btnProc.clicked.connect(procedi)
+        btnAnn.clicked.connect(dlg.reject)
+        self._exec_modal(dlg)
+
+
+    def _dlg_generatore_catalogo(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Crea catalogo HTML/PDF")
+        dlg.setModal(True)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Seleziona cosa impaginare:"))
+
+        rbAll   = QRadioButton("Tutto (Film + Serie/Anime)"); rbAll.setChecked(True)
+        rbFilm  = QRadioButton("Solo Film")
+        rbSerie = QRadioButton("Solo Serie/Anime")
+        lay.addWidget(rbAll); lay.addWidget(rbFilm); lay.addWidget(rbSerie)
+
+        cbSpecials = QCheckBox("Includi SPECIAL (stagione 0)")
+        lay.addWidget(cbSpecials)
+
+        row = QHBoxLayout()
+        btnGen = QPushButton("Genera")
+        btnAnn = QPushButton("Annulla")
+        row.addStretch(1); row.addWidget(btnGen); row.addWidget(btnAnn)
+        lay.addLayout(row)
+
+        def genera():
+            mode = "all" if rbAll.isChecked() else ("film" if rbFilm.isChecked() else "serie")
+            args = ["--mode", mode]
+            if cbSpecials.isChecked():
+                args.append("--include-specials")
+            if esegui_exe_con_argomenti("html_pdf.exe", args):
+                dlg.accept()
+
+        btnGen.clicked.connect(genera)
+        btnAnn.clicked.connect(dlg.reject)
+        self._exec_modal(dlg)
+
+    def _dlg_gestisci_gruppi(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Gestisci gruppi (franchise)")
+        dlg.setModal(True)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("Quali gruppi vuoi modificare?"))
+
+        rbFilm = QRadioButton("Film"); rbFilm.setChecked(True)
+        rbSerie = QRadioButton("Serie")
+        lay.addWidget(rbFilm); lay.addWidget(rbSerie)
+
+        row = QHBoxLayout()
+        btnApri = QPushButton("Apri")
+        btnAnn  = QPushButton("Annulla")
+        row.addStretch(1); row.addWidget(btnApri); row.addWidget(btnAnn)
+        lay.addLayout(row)
+
+        def apri():
+            exe = "Gestisci_gruppi_film.exe" if rbFilm.isChecked() else "Gestisci_gruppi_serie.exe"
+            if esegui_exe(exe):
+                dlg.accept()
+
+        btnApri.clicked.connect(apri)
+        btnAnn.clicked.connect(dlg.reject)
+        self._exec_modal(dlg)
+
+
+    
+
+
+
+# --- avvio ---
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    w = MasFlixQt()
+    w.resize(1280, 800)
+    w.show()
+    sys.exit(app.exec())

@@ -1,0 +1,401 @@
+
+================================================================================
+Analizzo serie: 12 Monkeys
+  S01: locali=13 tmdb=13 mancanti=[] extra=[]
+  S02: locali=13 tmdb=13 mancanti=[] extra=[]
+  S03: locali=10 tmdb=10 mancanti=[] extra=[]
+  S04: locali=11 tmdb=11 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Alien Earth
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Altered Carbon
+  S01: locali=10 tmdb=10 mancanti=[] extra=[]
+  S02: locali=8 tmdb=8 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: American Horror Stories
+  S01: locali=7 tmdb=7 mancanti=[] extra=[]
+  S02: locali=8 tmdb=8 mancanti=[] extra=[]
+  S03: locali=9 tmdb=9 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: American Horror Story
+  S01: locali=12 tmdb=12 mancanti=[] extra=[]
+  S02: locali=13 tmdb=13 mancanti=[] extra=[]
+  S03: locali=13 tmdb=13 mancanti=[] extra=[]
+  S04: locali=13 tmdb=13 mancanti=[] extra=[]
+  S05: locali=12 tmdb=12 mancanti=[] extra=[]
+  S06: locali=10 tmdb=10 mancanti=[] extra=[]
+  S07: locali=11 tmdb=11 mancanti=[] extra=[]
+  S08: locali=10 tmdb=10 mancanti=[] extra=[]
+  S09: locali=9 tmdb=9 mancanti=[] extra=[]
+  S10: locali=10 tmdb=10 mancanti=[] extra=[]
+  S11: locali=10 tmdb=10 mancanti=[] extra=[]
+  S12: locali=9 tmdb=9 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Ash vs Evil Dead
+  S01: locali=10 tmdb=10 mancanti=[] extra=[]
+  S02: locali=10 tmdb=10 mancanti=[] extra=[]
+  S03: locali=10 tmdb=10 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Black Mirror
+  S01: locali=3 tmdb=3 mancanti=[] extra=[]
+  S02: locali=4 tmdb=3 mancanti=[] extra=[4]
+  S03: locali=6 tmdb=6 mancanti=[] extra=[]
+  S04: locali=6 tmdb=6 mancanti=[] extra=[]
+  S05: locali=3 tmdb=3 mancanti=[] extra=[]
+  S06: locali=5 tmdb=5 mancanti=[] extra=[]
+  S07: locali=6 tmdb=6 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Chuck
+  S01: locali=13 tmdb=13 mancanti=[] extra=[]
+  S02: locali=22 tmdb=22 mancanti=[] extra=[]
+  S03: locali=19 tmdb=19 mancanti=[] extra=[]
+  S04: locali=24 tmdb=24 mancanti=[] extra=[]
+  S05: locali=13 tmdb=13 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Doctor Who
+   ℹ️ Override episodio (EPISODE_ID) per file 'Doctor Who 2005.6x00.Un Canto Di Natale.(2010 ITA Ep.Speciale).avi' -> episode_tmdb_id=315620 (usato per metadata).
+   ℹ️ Override episodio (EPISODE_ID) per file 'Doctor Who.9x13.Christmas Special The Husbands of River Song.mkv.mp4' -> episode_tmdb_id=371759 (usato per metadata).
+  S01: locali=13 tmdb=13 mancanti=[] extra=[]
+  S02: locali=13 tmdb=13 mancanti=[] extra=[]
+  S03: locali=14 tmdb=13 mancanti=[] extra=[0]
+  S04: locali=19 tmdb=13 mancanti=[] extra=[0, 14, 15, 16, 17, 18]
+  S05: locali=13 tmdb=13 mancanti=[] extra=[]
+  S06: locali=14 tmdb=13 mancanti=[] extra=[0]
+  S07: locali=14 tmdb=13 mancanti=[] extra=[14]
+  S08: locali=13 tmdb=12 mancanti=[] extra=[13]
+  S09: locali=13 tmdb=12 mancanti=[] extra=[13]
+  S10: locali=14 tmdb=12 mancanti=[] extra=[0, 13]
+  S11: locali=10 tmdb=10 mancanti=[] extra=[]
+  S12: locali=11 tmdb=10 mancanti=[] extra=[0]
+  S13: locali=10 tmdb=6 mancanti=[] extra=[0, 7, 8, 9]
+  S15: locali=1 tmdb=0 mancanti=[] extra=[8]
+  S00: locali=5 tmdb=0 mancanti=[] extra=[1, 2, 3, 4, 5]
+  S01: locali=7 tmdb=8 mancanti=[8] extra=[]
+     - E08 — Morte e Rinascita
+  S02: locali=9 tmdb=8 mancanti=[] extra=[0]
+
+================================================================================
+Analizzo serie: Dune - Prophecy
+  S01: locali=6 tmdb=6 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Fallout
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+  S02: locali=0 tmdb=8 mancanti=[1, 2, 3, 4, 5, 6, 7, 8] extra=[]
+     - E01 — Episodio 1
+     - E02 — Episodio 2
+     - E03 — Episodio 3
+     - E04 — Episodio 4
+     - E05 — Episodio 5
+     - E06 — Episodio 6
+     - E07 — Episodio 7
+     - E08 — Episodio 8
+
+================================================================================
+Analizzo serie: Farscape
+  S01: locali=22 tmdb=22 mancanti=[] extra=[]
+  S02: locali=22 tmdb=22 mancanti=[] extra=[]
+  S03: locali=22 tmdb=22 mancanti=[] extra=[]
+  S04: locali=22 tmdb=22 mancanti=[] extra=[]
+  S01: locali=2 tmdb=2 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Firefly
+  S01: locali=14 tmdb=11 mancanti=[2] extra=[12, 13, 14, 15]
+     - E02 — Il sopravvissuto
+
+================================================================================
+Analizzo serie: Fringe
+  S01: locali=20 tmdb=20 mancanti=[] extra=[]
+  S02: locali=23 tmdb=23 mancanti=[] extra=[]
+  S03: locali=22 tmdb=22 mancanti=[] extra=[]
+  S04: locali=22 tmdb=22 mancanti=[] extra=[]
+  S05: locali=13 tmdb=13 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Future Man
+  S01: locali=13 tmdb=13 mancanti=[] extra=[]
+  S02: locali=13 tmdb=13 mancanti=[] extra=[]
+  S03: locali=8 tmdb=8 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Heroes
+  S01: locali=23 tmdb=23 mancanti=[] extra=[]
+  S02: locali=11 tmdb=11 mancanti=[] extra=[]
+  S03: locali=25 tmdb=25 mancanti=[] extra=[]
+  S04: locali=19 tmdb=19 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Heroes Reborn
+  ⚠️ File non mappati: 6
+     - F:\DivX\Altro\SerieTV\Heroes Reborn\Introduzione\Heroes Reborn - Dark Matters - Webisodio 1.DL.720p.SUB.ITA.By.Igor.Spengler.mkv
+     - F:\DivX\Altro\SerieTV\Heroes Reborn\Introduzione\Heroes Reborn - Dark Matters - Webisodio 2.DL.720p.SUB.ITA.By.Igor.Spengler.mkv
+     - F:\DivX\Altro\SerieTV\Heroes Reborn\Introduzione\Heroes Reborn - Dark Matters - Webisodio 3.DL.720p.SUB.ITA.By.Igor.Spengler.mkv
+     - F:\DivX\Altro\SerieTV\Heroes Reborn\Introduzione\Heroes Reborn - Dark Matters - Webisodio 4.DL.720p.SUB.ITA.By.Igor.Spengler.mkv
+     - F:\DivX\Altro\SerieTV\Heroes Reborn\Introduzione\Heroes Reborn - Dark Matters - Webisodio 5.DL.720p.SUB.ITA.By.Igor.Spengler.mkv
+     - F:\DivX\Altro\SerieTV\Heroes Reborn\Introduzione\Heroes Reborn - Dark Matters - Webisodio 6.DL.720p.SUB.ITA.By.Igor.Spengler.mkv
+  S01: locali=13 tmdb=13 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Il mistero dei Templari
+  S01: locali=10 tmdb=10 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Il problema dei 3 corpi
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Iron Fist
+  S01: locali=13 tmdb=13 mancanti=[] extra=[]
+  S02: locali=10 tmdb=10 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Just Beyond
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: L'ombra dello Scorpione
+  S01: locali=5 tmdb=4 mancanti=[] extra=[5]
+
+================================================================================
+Analizzo serie: La Ruota del Tempo
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+  S02: locali=8 tmdb=8 mancanti=[] extra=[]
+  S03: locali=8 tmdb=8 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Le terrificanti avventure di Sabrina
+  S01: locali=20 tmdb=20 mancanti=[] extra=[]
+  S02: locali=16 tmdb=16 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Loki
+  S01: locali=6 tmdb=6 mancanti=[] extra=[]
+  S02: locali=6 tmdb=6 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Loop
+  S01: locali=9 tmdb=8 mancanti=[] extra=[0]
+
+================================================================================
+Analizzo serie: Lucifer
+  S01: locali=13 tmdb=13 mancanti=[] extra=[]
+  S02: locali=18 tmdb=18 mancanti=[] extra=[]
+  S03: locali=26 tmdb=26 mancanti=[] extra=[]
+  S04: locali=10 tmdb=10 mancanti=[] extra=[]
+  S05: locali=16 tmdb=16 mancanti=[] extra=[]
+  S06: locali=10 tmdb=10 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Mercoledì
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+  S02: locali=8 tmdb=8 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Merlin
+  S01: locali=13 tmdb=13 mancanti=[] extra=[]
+  S02: locali=13 tmdb=13 mancanti=[] extra=[]
+  S03: locali=13 tmdb=13 mancanti=[] extra=[]
+  S04: locali=13 tmdb=13 mancanti=[] extra=[]
+  S05: locali=13 tmdb=13 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: One Piece Live Action
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+  S02: locali=0 tmdb=1 mancanti=[1] extra=[]
+     - E01 — Episodio 1
+
+================================================================================
+Analizzo serie: Percy Jackson e gli dei dell'Olimpo
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+  S02: locali=0 tmdb=1 mancanti=[1] extra=[]
+     - E01 — Episodio 1
+
+================================================================================
+Analizzo serie: Resident Alien
+  S01: locali=10 tmdb=10 mancanti=[] extra=[]
+  S02: locali=16 tmdb=16 mancanti=[] extra=[]
+  S03: locali=0 tmdb=8 mancanti=[1, 2, 3, 4, 5, 6, 7, 8] extra=[]
+     - E01 — Episodio 1
+     - E02 — Episodio 2
+     - E03 — Episodio 3
+     - E04 — Episodio 4
+     - E05 — Episodio 5
+     - E06 — Episodio 6
+     - E07 — Episodio 7
+     - E08 — Episodio 8
+  S04: locali=0 tmdb=10 mancanti=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10] extra=[]
+     - E01 — Episodio 1
+     - E02 — Episodio 2
+     - E03 — Episodio 3
+     - E04 — Episodio 4
+     - E05 — Episodio 5
+     - E06 — Episodio 6
+     - E07 — Episodio 7
+     - E08 — Episodio 8
+     - E09 — Episodio 9
+     - E10 — Episodio 10
+
+================================================================================
+Analizzo serie: Rick and Morty
+  S01: locali=11 tmdb=11 mancanti=[] extra=[]
+  S02: locali=10 tmdb=10 mancanti=[] extra=[]
+  S03: locali=10 tmdb=10 mancanti=[] extra=[]
+  S04: locali=10 tmdb=10 mancanti=[] extra=[]
+  S05: locali=10 tmdb=10 mancanti=[] extra=[]
+  S06: locali=10 tmdb=10 mancanti=[] extra=[]
+  S07: locali=10 tmdb=10 mancanti=[] extra=[]
+  S08: locali=0 tmdb=10 mancanti=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10] extra=[]
+     - E01 — Episodio 1
+     - E02 — Episodio 2
+     - E03 — Episodio 3
+     - E04 — Episodio 4
+     - E05 — Episodio 5
+     - E06 — Episodio 6
+     - E07 — Episodio 7
+     - E08 — Episodio 8
+     - E09 — Episodio 9
+     - E10 — Episodio 10
+
+================================================================================
+Analizzo serie: School Spirits
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+  S02: locali=8 tmdb=8 mancanti=[] extra=[]
+  S03: locali=0 tmdb=0 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Secret Invasion
+  S01: locali=6 tmdb=6 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: 0. Star Trek - Serie Classica
+  S00: locali=1 tmdb=0 mancanti=[] extra=[1]
+  S01: locali=28 tmdb=29 mancanti=[11] extra=[]
+     - E11 — L'ammutinamento (1)
+  S02: locali=26 tmdb=26 mancanti=[] extra=[]
+  S03: locali=24 tmdb=24 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: 1. Star Trek - The Next Generation
+  S01: locali=25 tmdb=25 mancanti=[] extra=[]
+  S02: locali=22 tmdb=22 mancanti=[] extra=[]
+  S03: locali=26 tmdb=26 mancanti=[] extra=[]
+  S04: locali=26 tmdb=26 mancanti=[] extra=[]
+  S05: locali=26 tmdb=26 mancanti=[] extra=[]
+  S06: locali=26 tmdb=26 mancanti=[] extra=[]
+  S07: locali=25 tmdb=25 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: 2. Star Trek - Deep Space Nine
+  S01: locali=19 tmdb=19 mancanti=[] extra=[]
+  S02: locali=26 tmdb=26 mancanti=[] extra=[]
+  S03: locali=26 tmdb=26 mancanti=[] extra=[]
+  S04: locali=25 tmdb=25 mancanti=[] extra=[]
+  S05: locali=26 tmdb=26 mancanti=[] extra=[]
+  S06: locali=26 tmdb=26 mancanti=[] extra=[]
+  S07: locali=25 tmdb=26 mancanti=[26] extra=[]
+     - E26 — Quel che si lascia (Parte 2)
+
+================================================================================
+Analizzo serie: 3. Star Trek - Voyager
+  S01: locali=15 tmdb=15 mancanti=[] extra=[]
+  S02: locali=26 tmdb=26 mancanti=[] extra=[]
+  S03: locali=26 tmdb=26 mancanti=[] extra=[]
+  S04: locali=26 tmdb=26 mancanti=[] extra=[]
+  S05: locali=25 tmdb=25 mancanti=[] extra=[]
+  S06: locali=26 tmdb=26 mancanti=[] extra=[]
+  S07: locali=24 tmdb=25 mancanti=[10] extra=[]
+     - E10 — In carne e ossa (2)
+
+================================================================================
+Analizzo serie: 4. Star Trek - Enterprise
+  S01: locali=25 tmdb=25 mancanti=[] extra=[]
+  S02: locali=26 tmdb=26 mancanti=[] extra=[]
+  S03: locali=24 tmdb=24 mancanti=[] extra=[]
+  S04: locali=22 tmdb=22 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: 5. Star Trek - Discovery
+  S01: locali=15 tmdb=15 mancanti=[] extra=[]
+  S02: locali=14 tmdb=14 mancanti=[] extra=[]
+  S03: locali=13 tmdb=13 mancanti=[] extra=[]
+  S04: locali=13 tmdb=13 mancanti=[] extra=[]
+  S05: locali=10 tmdb=10 mancanti=[] extra=[]
+  S01: locali=4 tmdb=4 mancanti=[] extra=[]
+  S02: locali=6 tmdb=6 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: 6. Star Trek - Picard
+  S01: locali=10 tmdb=10 mancanti=[] extra=[]
+  S02: locali=10 tmdb=10 mancanti=[] extra=[]
+  S03: locali=10 tmdb=10 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: 7. Star Trek - Strange New Worlds
+  S01: locali=10 tmdb=10 mancanti=[] extra=[]
+  S02: locali=10 tmdb=10 mancanti=[] extra=[]
+  S03: locali=10 tmdb=10 mancanti=[] extra=[]
+  S04: locali=0 tmdb=0 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: 8. Star Trek - Lower Decks
+  S01: locali=10 tmdb=10 mancanti=[] extra=[]
+  S02: locali=10 tmdb=10 mancanti=[] extra=[]
+  S03: locali=10 tmdb=10 mancanti=[] extra=[]
+  S04: locali=10 tmdb=10 mancanti=[] extra=[]
+  S05: locali=10 tmdb=10 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Stargate Atlantis
+  S01: locali=20 tmdb=20 mancanti=[] extra=[]
+  S02: locali=20 tmdb=20 mancanti=[] extra=[]
+  S03: locali=20 tmdb=20 mancanti=[] extra=[]
+  S04: locali=20 tmdb=20 mancanti=[] extra=[]
+  S05: locali=20 tmdb=20 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Stargate SG-1
+  S01: locali=21 tmdb=22 mancanti=[2] extra=[]
+     - E02 — I figli degli dei: Parte 2
+  S02: locali=22 tmdb=22 mancanti=[] extra=[]
+  S03: locali=22 tmdb=22 mancanti=[] extra=[]
+  S04: locali=22 tmdb=22 mancanti=[] extra=[]
+  S05: locali=22 tmdb=22 mancanti=[] extra=[]
+  S06: locali=22 tmdb=22 mancanti=[] extra=[]
+  S07: locali=22 tmdb=22 mancanti=[] extra=[]
+  S08: locali=20 tmdb=20 mancanti=[] extra=[]
+  S09: locali=20 tmdb=20 mancanti=[] extra=[]
+  S10: locali=20 tmdb=20 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Stargate SG-U
+  S01: locali=20 tmdb=20 mancanti=[] extra=[]
+  S02: locali=20 tmdb=20 mancanti=[] extra=[]
+
+================================================================================
+Analizzo serie: Stranger Things
+  S01: locali=8 tmdb=8 mancanti=[] extra=[]
+  S02: locali=9 tmdb=9 mancanti=[] extra=[]
+  S03: locali=8 tmdb=8 mancanti=[] extra=[]
+  S04: locali=9 tmdb=9 mancanti=[] extra=[]
+  S05: locali=0 tmdb=8 mancanti=[1, 2, 3, 4, 5, 6, 7, 8] extra=[]
+     - E01 — Episodio 1
+     - E02 — Episodio 2
+     - E03 — Episodio 3
+     - E04 — Episodio 4
+     - E05 — Episodio 5
+     - E06 — Episodio 6
+     - E07 — Episodio 7
+     - E08 — Episodio 8
+
+================================================================================
+Analizzo serie: Supernatural
